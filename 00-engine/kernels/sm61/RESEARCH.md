@@ -31,7 +31,7 @@ Class IDs (open-gpu-doc unless noted; 580-driver copy in parens where checked):
 | PASCAL_CHANNEL_GPFIFO_A | 0xC06F | `classes/host/clc06f.h:42` (580: `/usr/src/nvidia-580.196.07/nvidia-uvm/clc06f.h:43`) |
 | PASCAL_COMPUTE_A | 0xC0C0 | `classes/compute/clc0c0.h:31` |
 | PASCAL_DMA_COPY_A | 0xC0B5 | `classes/dma-copy/clc0b5.h:33` (580: `clc0b5.h:33` per earlier grep) |
-| PASCAL_A (GF100) | 0xC097 | `classes/3d/clc097.h:32` |
+| PASCAL_A (generic pre-Volta 3D class; informational only — GP102 uses the C06F/C0C0/C0B5 IDs above) | 0xC097 | `classes/3d/clc097.h:32` (verified: `#define PASCAL_A 0xC097`) |
 | PASCAL_B / PASCAL_COMPUTE_B | 0xC197 / 0xC1C0 | `classes/3d/clc197.h:32` / `classes/compute/clc1c0.h:31` (B-series; GP102/P40 is A-series — informational only) |
 | USERMODE_A | 0xC361 = Volta+ ONLY | no USERMODE class exists for Pascal (grep of open-gpu-doc `classes/` finds USERMODE only under c361/c461/c561/c661/c761) |
 
@@ -140,20 +140,20 @@ Key V01_07 fields (MW bit ranges from `clc0c0qmd.h`; dw = bit/32):
 | DEPENDENT_QMD_SCHEDULE_ENABLE / TYPE | MW(205)/(206) | dw6[13]/[14] | `QMD_DW4_DEP_LINK` dw4[13:14] (`nvrm_consts.inc:327`) | same bits, **DIFF dw** |
 | DEPENDENT_QMD_FIELD_COPY | MW(207) | dw6[15] | — | n/a |
 | CIRCULAR_QUEUE_SIZE | MW(248:224) | dw7[24:0] | — | n/a |
-| INVALIDATE_TEXTURE_HEADER/SAMPLER/DATA/SHADER_DATA/INSTR/CONSTANT_CACHE | MW(250)-(255) | dw7[22:27] | `QMD_DW5_INVALIDATE` dw5[29] (`nvrm_consts.inc:328`) | **DIFF dw+bit** (shader-data = MW(253) = dw7[29]) |
+| INVALIDATE_TEXTURE_HEADER/SAMPLER/DATA/SHADER_DATA/INSTR/CONSTANT_CACHE | MW(250)-(255) | dw7[31:26] | `QMD_DW5_INVALIDATE` dw5[29] (`nvrm_consts.inc:328`) | **DIFF dw+bit** (shader-data = MW(253) = dw7[29]) |
 | **PROGRAM_OFFSET** | MW(287:256) | **dw8[31:0]** | Volta `PROGRAM_ADDRESS` 64-bit dw48/49 | **DIFF — no 64-bit program address on Pascal; semantics OPEN (see below)** |
 | CIRCULAR_QUEUE_ADDR_LOWER/UPPER/ENTRY_SIZE | MW(319:288)/(327:320)/(351:336) | dw9 / dw10[7:0] / dw10[31:16] | — | n/a (candidate program-base mechanism, OPEN) |
 | RELEASE_MEMBAR_TYPE | MW(366) | dw11[14] | `QMD_DW11_FLAGS` bit14 (`nvrm_consts.inc:329`) | SAME |
 | CWD_MEMBAR_TYPE | MW(369:368) | dw11[17:16] | dw11[17:16] (`nvrm_consts.inc:329`) | SAME |
-| CWD_REFERENCE_COUNT_ID | MW(357:352) | dw11[25:20] | — | n/a |
+| CWD_REFERENCE_COUNT_ID | MW(357:352) | dw11[5:0] | — | n/a |
 | API_VISIBLE_CALL_LIMIT | MW(378) | dw11[26] | dw11[26] (`nvrm_consts.inc:329`) | SAME |
 | SAMPLER_INDEX | MW(382) | dw11[30] | dw11[30] (`nvrm_consts.inc:329`) | SAME |
-| CTA_RASTER_WIDTH/HEIGHT/DEPTH | MW(415:384)/(431:416)/(447:432) | dw12/dw13/dw14 | grid dw12-14 | SAME |
-| CTA_RASTER_*_RESUME | MW(479:448)-(511:496) | dw15/dw16 | — | n/a |
+| CTA_RASTER_WIDTH/HEIGHT/DEPTH | MW(415:384)/(431:416)/(447:432) | dw12/dw13/dw13[31:16] | grid W dw12, H dw13, D dw14 (`nvrm.asm:827`) | **DIFF for DEPTH** (W/H SAME; Pascal packs D into dw13[31:16], Volta into dw14) |
+| CTA_RASTER_*_RESUME | MW(479:448)-(511:496) | W dw14 / H dw15[15:0] / D dw15[31:16] | — | n/a |
 | SHARED_MEMORY_SIZE | MW(561:544) | dw17[17:0] | dw17[17:0] (`nvrm_consts.inc:341` area) | SAME |
 | (Volta SMEM_CFG/MAX_SMEM_CFG dw17[31:18]) | absent in V01_07 | — | `QMD_MAX_SMEM_CFG_VOLTA` dw17[31:25] (`nvrm_consts.inc:341`) | **DIFF — Pascal uses L1_CONFIGURATION instead** |
-| QMD_VERSION (minor) | MW(579:576) | dw18[19:16] | `QMD_VERSION_V02_02 0x22` dw18[7:0] (`nvrm_consts.inc:339`) | **DIFF position; Pascal value: minor=7, major=1** |
-| QMD_MAJOR_VERSION | MW(583:580) | dw18[23:20] | (dw18[7:4] in Volta encoding) | **DIFF position** |
+| QMD_VERSION (minor) | MW(579:576) | dw18[3:0] | `QMD_VERSION_V02_02 0x22` dw18[7:0] (`nvrm_consts.inc:339`) | **SAME position** (Pascal minor[3:0] + major[7:4] = dw18[7:0], as Volta's 0x22); **value differs: Pascal 0x17 (minor=7, major=1)** |
+| QMD_MAJOR_VERSION | MW(583:580) | dw18[7:4] | (major=2 occupies dw18[7:4] within `0x22`) | **SAME position; value differs (1 vs 2)** |
 | CTA_THREAD_DIMENSION0/1/2 | MW(607:592)/(623:608)/(639:624) | dw18[31:16] / dw19[15:0] / dw19[31:16] | block_x dw18[31:16], block_yz dw19 | SAME |
 | CONSTANT_BUFFER_VALID(i) | MW(640+i) | dw20[i] | cb_valid dw20 | SAME |
 | L1_CONFIGURATION | MW(671:669) | dw20[31:29] | (Volta: none — SMEM_CFG instead) | **Pascal-only carveout knob** |
@@ -388,7 +388,7 @@ Evidence:
   expectation (64-bit → kepler.py path) is half-right on width.
 - But kepler.py's layout model does NOT fit: Kepler packs code as dense
   64-byte groups = 1 control word + 7 instructions with one schedule byte per
-  instruction (`00-engine/tools/sass-toolchain/kepler.py:3-7`,
+  instruction (`00-engine/tools/sass-toolchain/kepler.py:23-24`,
   `GROUP=7`, `CONTROL_TAG=0b000010<<58`). SM61 control is SPARSE — emitted
   only before insns/groups needing non-default scheduling (§3; `matrix.txt`)
   — and SM61 opcodes/fields differ from SM37 throughout (§3 XMAD/LOP/IADD
