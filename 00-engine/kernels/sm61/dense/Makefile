@@ -48,6 +48,7 @@ $(BUILD)/kernels_sm61.o: kernels_sm61.asm sass_sm61.inc kernels_prefill_sm61.asm
 # pascal.py opcode oracle, stub/alias classification.
 audit: $(BUILD)/kernels_sm61.o $(BUILD)/asm-llm-gpu
 	python3 audit_sass_sm61.py $(BUILD)/kernels_sm61.o $(BUILD)/asm-llm-gpu
+	python3 -B provenance_sm61.py $(BUILD)/kernels_sm61.o
 
 $(BUILD)/gguf_loader.o: $(BASE)/gguf_loader.asm $(BASE)/gguf_consts.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
