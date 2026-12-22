@@ -55,6 +55,14 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 ; gpu_init NOP-probe PB 0x210000 (nvrm.asm:1551).
 %define GPU_GPFIFO_VA       96      ; g_gpu context offset: ring base VA
 %define GPFIFO_SEM_SLOT     0x270000
+; TAIL_FLAG + STATE: same class as GPFIFO_SEM_SLOT — engine-written,
+; CPU-polled targets must be GMMU-resident. TAIL_FLAG is the tail QMD's REL0
+; target; STATE holds out_tok, which the argmax kernel writes through the
+; pointer baked at QMD+0x148 (SASS derives out_tok = STATE+8, so the whole
+; struct moves — CPU {tok,pos} writes are unaffected: ring is WC-mapped at
+; the same VA). Slots sit between the probe PB (0x210000) and GPFIFO_SEM_SLOT.
+%define GPFIFO_TAIL_SLOT      0x230000
+%define GPFIFO_STATE_SLOT     0x240000
 
 ; --- Shared symbols (tokenizer.asm, math.asm, syscalls.asm) ---
 extern sys_openat_ro
@@ -121,8 +129,8 @@ extern k_copy_last_x
 %define GMOD_VRAM_ROPE_SIN  56
 %define GMOD_VRAM_KCACHE    64
 %define GMOD_VRAM_VCACHE    72
-%define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
-%define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}
+%define GMOD_SYS_CTRL       80      ; low-VA sysmem (pushbufs, prompt_ids, QMDs, chains — CPU-written; state/sem ring-internal)
+%define GMOD_STATE_VA       88      ; ring slot: {tok, pos, out_tok, pad, B, start_pos, B_pad}
 %define GMOD_SEM_VA         96      ; u64 sem_done — ring slot (GPFIFO_SEM_SLOT)
 %define GMOD_PB_PREFILL_VA  104     ; +0x00200
 %define GMOD_PB_DECODE_VA   112     ; +0x00300
@@ -151,7 +159,7 @@ extern k_copy_last_x
 %define GMOD_INV_HDIM       252     ; f32 (1/head_dim)
 %define GMOD_KV_HEAD_STRIDE 256     ; u32 (max_seq * head_dim * 4)
 %define GMOD_LAYER_KV_BYTES 264     ; u64 (n_kv_heads * max_seq * head_dim * 4)
-%define GMOD_TAIL_FLAG_VA   272     ; +0x00180: u64 tail completion flag for DEPENDENT_QMD0 chain
+%define GMOD_TAIL_FLAG_VA   272     ; ring slot: u64 tail completion flag for DEPENDENT_QMD0 chain
 %define GMOD_CHAIN_PREF_VA  280     ; packed 256B chained QMDs for single-tok prefill
 %define GMOD_CHAIN_DEC_VA   288     ; packed 256B chained QMDs for single-tok decode
 ; Batched Tensor Core (IMMA.16832) Prefill buffers & graphs:
@@ -1757,14 +1765,22 @@ gpu_model_init:
     test    rax, rax
     jz      .err_alloc
     mov     [rbp + GMOD_SYS_CTRL], rax
-    mov     [rbp + GMOD_STATE_VA], rax
+    ; STATE ring-internal (GPFIFO_STATE_SLOT): out_tok at STATE+8 is
+    ; engine-written (argmax store via the QMD+0x148 pointer) + CPU-read —
+    ; an off-ring store never lands. Whole struct moves because SASS derives
+    ; out_tok from the baked pointer; CPU {tok,pos} path unchanged (WC map).
+    mov     rcx, [g_gpu + GPU_GPFIFO_VA]
+    add     rcx, GPFIFO_STATE_SLOT
+    mov     [rbp + GMOD_STATE_VA], rcx
     ; sem_done lives ring-internally, NOT at SYS_CTRL+0x100: engine sem
     ; writes only land on GMMU-resident VAs (see GPFIFO_SEM_SLOT above).
     mov     rcx, [g_gpu + GPU_GPFIFO_VA]
     add     rcx, GPFIFO_SEM_SLOT
     mov     [rbp + GMOD_SEM_VA], rcx
     mov     qword [rcx], 0
-    lea     rcx, [rax + 0x00180]
+    ; TAIL_FLAG (tail QMD REL0 target, CPU-polled) — same class: ring-internal.
+    mov     rcx, [g_gpu + GPU_GPFIFO_VA]
+    add     rcx, GPFIFO_TAIL_SLOT
     mov     [rbp + GMOD_TAIL_FLAG_VA], rcx
     mov     qword [rcx], 0
     mov     qword [rbp + GMOD_SEQ_COUNTER], 0

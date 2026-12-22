@@ -61,7 +61,7 @@ default rel
 %define GPU_LOW_VA_CUR      128     ; u64 (bump allocator <40-bit)
 %define GPU_HIGH_VA_CUR     136     ; u64 (bump allocator >=128GB)
 %define GPU_LMEM_VA         144     ; u64 (shader local memory backing)
-%define GPU_INIT_PB_VA      152     ; u64 (scratch pushbuffer + sem in sysmem, 64KB)
+%define GPU_INIT_PB_VA      152     ; u64 (scratch pushbuffer in sysmem, 64KB; sem ring-internal)
 %define GPU_SEM_SEQ         160     ; u64 (monotonic semaphore counter)
 %define GPU_UUID            168     ; 16 bytes
 %define GPU_FB_SIZE         184     ; u64
@@ -78,6 +78,14 @@ default rel
 %define GPFIFO_COMP_USERD   0x080000
 %define GPFIFO_COPY_OFF     0x100000
 %define GPFIFO_COPY_USERD   0x180000
+; Ring-internal semaphore slot for gpu_dma_copy: engine semaphore writes only
+; land on GMMU/HVASPACE-resident VAs (inside this buffer). The old off-ring
+; target (INIT_PB+0x8000, fresh NVOS46 DMA-only alloc) never landed and wedged
+; the copy channel. Buffer is zeroed whole at alloc (Step 10) so the slot
+; starts at 0; ring is CPU-WC-mapped at the same VA so gpu_wait_u64 still
+; works. No collision: probe PB 0x210000 (8 B), gpu_model slots 0x230000 /
+; 0x240000, init sem 0x270000.
+%define GPFIFO_DMA_SEM_SLOT 0x220000
 
 section .rodata
 str_dev_ctl:    db "/dev/nvidiactl", 0
@@ -784,8 +792,9 @@ gpu_dma_copy:
     mov     r13, rsi                    ; src
     mov     r14, rdx                    ; size
     mov     rbx, [rel g_active_gpu]
-    mov     r8, [rbx + GPU_INIT_PB_VA]  ; pushbuffer at +0, semaphore at +0x8000
-    lea     r9, [r8 + 0x8000]           ; sem_va (also CPU ptr!)
+    mov     r8, [rbx + GPU_INIT_PB_VA]  ; pushbuffer (off-ring PB fetch proven, 4Q)
+    mov     r9, [rbx + GPU_GPFIFO_VA]   ; sem_va (also CPU ptr!): ring-internal slot —
+    add     r9, GPFIFO_DMA_SEM_SLOT     ; engine sem writes only land on ring VAs
     inc     qword [rbx + GPU_SEM_SEQ]
     mov     r10, [rbx + GPU_SEM_SEQ]
 
@@ -1678,7 +1687,7 @@ gpu_init:
     call    sys_write_str
 .e5_cont:
 
-    ; Step 13: Alloc 16 MiB VRAM for shader local memory + 64 KiB sysmem for init pushbuf & semaphores
+    ; Step 13: Alloc 16 MiB VRAM for shader local memory + 64 KiB sysmem for init pushbuf
     mov     rdi, (16 << 20)
     xor     esi, esi                    ; pure VRAM
     call    gpu_alloc
@@ -1692,8 +1701,6 @@ gpu_init:
     test    rax, rax
     jz      .err34
     mov     [rbx + GPU_INIT_PB_VA], rax
-    ; Zero semaphore at +0x8000
-    mov     qword [rax + 0x8000], 0
     mov     qword [rbx + GPU_SEM_SEQ], 0
 
     ; E8-LEVER-C: bare-sem smoke (Step 14 E8b) DISABLED. It submits host c06f
