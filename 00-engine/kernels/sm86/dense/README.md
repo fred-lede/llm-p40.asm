@@ -159,6 +159,15 @@ and unaligned weights use the generic kernel. Run `make test-rms-pack` with
 NumPy and nvdisasm to compare the FP32 output, packed bytes and scales
 against that kernel without a GPU.
 
+For decode layers with Q4_K Gate and Up, `make SASS_DEFINES="-DSASS_SM120 -DFUSE_NORM_Q4"`
+lets the same CTA normalize, quantize and consume its input. It saves a
+post-attention kernel launch at the cost of repeating the norm across
+blocks. The fused path requires width 1024 and 16-byte aligned post-norm
+weights. Other layers keep the separate norm. Run `make test-norm-q4`
+with NumPy and an SM120-capable nvdisasm (CI uses 12.9.88)
+to compare the fused result (including partial row tiles) with the
+separate kernels in the SASS emulator.
+
 ### Host CPUs without AVX
 
 The host code uses AVX2 and F16C by default. `make SSE2=1` builds it for the x86-64 baseline instead, for older hosts such as Westmere-EP Xeons. The GPU kernels are unchanged, and the weights it stages for the GPU are byte-identical to the default build's. So far the SSE2 build has been run only under emulation (qemu-user with a Westmere CPU model), not on a physical pre-AVX host with a GPU.

@@ -1505,11 +1505,11 @@ KERNEL k_moe_down_q5k_accum
 ;     grid = ((N + 3) / 4, batch, 1), block = 128, regs = 64, shmem = 0x400
 ;     Same c0[0x160..0x19b] ABI as k_moe_down_q5k_accum (row_stride = (K/256)*144).
 ; ============================================================================
-%macro EMIT_Q4K_COMPUTE_STAGE 4
+%macro EMIT_Q4K_COMPUTE_STAGE 4-5 R29
     ; %1 = hdr_base (12 or 48), %2 = qs_reg (30 or 52), %3 = weight wait mask (2 or 4),
-    ; %4 = init_dot (1=write R29 fresh, 0=accum into R29).
+    ; %4 = init_dot (1=initialize, 0=accumulate), %5 = dot register.
     ; Persistent regs read: R2(B0), R4(B1), R42(B0H), R43(B1H), R16..23(x), P4, P5.
-    ; Scratch modified: hdr_base+1/2, R24..27, R31..36, R46, R29.
+    ; Scratch modified: hdr_base+1/2, R24..27, R31..36, R46, %5.
     S_SHF_R_U32_I       R31, %2, 16, CTRL_WAIT(%3, 1)
     S_LOP3_3I           R24, %2,  0x000f, R2,  LOP3_AB_OR_C, CTRL_ALU(1)
     S_LOP3_3I           R25, %2,  0x0f00, R4,  LOP3_AB_OR_C, CTRL_ALU(PAD120(2, 1)) ; SM120: R31 read 5 cycles after its SHF (3.2)
@@ -1572,77 +1572,15 @@ KERNEL k_moe_down_q5k_accum
     S_FFMA_R            R32, R31, R35, R32, CTRL_ALU(1)
     S_FFMA_R            R34, R46, R36, R34, CTRL_ALU(4)
 %if %4 == 1
-    S_FMUL_R            R29, R26, R32, CTRL_ALU(4)
-    S_FFMA_NEGA_R       R29, R27, R34, R29, CTRL_ALU(4)
+    S_FMUL_R            %5, R26, R32, CTRL_ALU(4)
 %else
-    S_FFMA_R            R29, R26, R32, R29, CTRL_ALU(4)
-    S_FFMA_NEGA_R       R29, R27, R34, R29, CTRL_ALU(4)
+    S_FFMA_R            %5, R26, R32, %5, CTRL_ALU(4)
 %endif
+    S_FFMA_NEGA_R       %5, R27, R34, %5, CTRL_ALU(4)
 %endmacro
 
 KERNEL k_moe_down_q4k_accum
-    S_S2R               R0, SR_TID_X, CTRL_WR(0, 1)
-    S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 1)   ; cta_x
-    S_S2R               R44, SR_CTAID_Y, CTRL_WR(2, 1)  ; tok (0..batch-1)
-    S_MOV_C0            R40, 0x194, CTRL_ALU(1)         ; topk
-    S_MOV_C0            R45, 0x190, CTRL_ALU(1)         ; row_stride
-    S_MOV_C0            R47, 0x188, CTRL_ALU(1)         ; N
-    S_MOV_C0            R54, 0x160, CTRL_ALU(1)         ; w_va
-    S_MOV_C0            R55, 0x164, CTRL_ALU(1)
-    S_MOV_C0            R56, 0x168, CTRL_ALU(1)         ; x_va
-    S_MOV_C0            R57, 0x16c, CTRL_ALU(1)
-    S_MOV_C0            R58, 0x18c, CTRL_ALU(1)         ; K
-    S_MOV_I             R28, 1, CTRL_ALU(1)
-    S_MOV_I             R37, F32_ZERO, CTRL_ALU(1)      ; row_acc = 0.0f
-    S_MOV_I             R2,  F32_MAGIC_B0, CTRL_ALU(1)
-    S_MOV_I             R4,  F32_MAGIC_B1, CTRL_ALU(1)
-    S_MOV_I             R42, F32_MAGIC_B0H, CTRL_ALU(1)
-    S_MOV_I             R43, F32_MAGIC_B1H, CTRL_ALU(4)
-
-    ; Cooperatively cache sids[tok, 0..topk-1] & sprob[tok, 0..topk-1] in SMEM ONCE!
-    S_ISETP_U32_I       CMP_GE, P1, R0, 32, CTRL_WAIT_YLD(7, 13)
-    S_BRA               .q4dn_smem_wait, PRED_P1, CTRL_ALU(5)
-    S_ISETP_U32_R       CMP_LT, P0, R0, R40, CTRL_YLD(13)
-    S_IMAD_R            R5, R44, R40, R0, CTRL_ALU(6)
-    S_MOV_C0            R16, 0x178, CTRL_ALU(1)
-    S_MOV_C0            R17, 0x17c, CTRL_ALU(1)
-    S_MOV_C0            R18, 0x180, CTRL_ALU(1)
-    S_MOV_C0            R19, 0x184, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R16, R5, 4, R16, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R18, R5, 4, R18, CTRL_ALU(6)
-    S_LDG_E             R12, R16, 0, CTRL_WR(3, 1), PRED_P0
-    S_LDG_E             R13, R18, 0, CTRL_WR(4, 1), PRED_P0
-    S_SHL_I             R14, R0, 2, CTRL_ALU(6)
-    S_STS               R14, 0,   R12, CTRL_RD_WAIT(RB120(2), 8, 1),  PRED_P0
-    S_STS               R14, 128, R13, CTRL_RD_WAIT(RB120(2), 16, 4), PRED_P0
-.q4dn_smem_wait:
-    S_BAR_SYNC          CTRL_WAIT(WB120(4), 6)          ; SM120: STS read R12..R14 (3.8)
-
-    ; Assign 1 row per warp (4 rows/CTA): no more BAR.SYNC needed!
-    S_SHF_R_U32_I       R38, R0, 5, CTRL_ALU(1)         ; warp (0..3)
-    S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6) ; lane (0..31)
-    S_IMAD_I            R1, R1, 4, R38, CTRL_ALU(6)     ; row = cta_x*4 + warp
-    S_ISETP_U32_R       CMP_GE, P0, R1, R47, CTRL_YLD(13)
-    S_EXIT              PRED_P0, CTRL_ALU(4)
-
-    S_ISETP_U32_I       CMP_GE, P4, R0, 16, CTRL_ALU(1)
-    S_LOP3_I            R5, R0, 8, LOP3_AND, CTRL_ALU(6)
-    S_ISETP_U32_I       CMP_NE, P5, R5, 0, CTRL_ALU(1)
-
-    ; Precompute Q4_K qs lane offset ONCE: R39 = 16 + lane*4
-    S_SHL_I             R39, R0, 2, CTRL_ALU(6)
-    S_IADD3_I           R39, R39, 16, RZ, CTRL_ALU(1)
-
-    ; Base x_ptr for (tok, rank=0, lane): x_va + (tok*topk*K + c*64 + off4)*4
-    S_IMAD_R            R15, R44, R40, RZ, CTRL_ALU(6)  ; tok * topk
-    S_IMAD_R            R15, R15, R58, RZ, CTRL_ALU(6)  ; tok * topk * K
-    S_IMAD_WIDE_U32_I   R56, R15, 4, R56, CTRL_ALU(6)
-    S_SHF_R_U32_I       R15, R0, 3, CTRL_ALU(1)         ; c = lane >> 3
-    S_LOP3_I            R20, R0, 7, LOP3_AND, CTRL_ALU(6) ; lane & 7
-    S_SHL_I             R20, R20, 4, CTRL_ALU(6)        ; off4 * 4 bytes
-    S_IMAD_I            R15, R15, 256, R20, CTRL_ALU(6)
-    S_IMAD_WIDE_U32_I   R56, R15, 1, R56, CTRL_ALU(6)   ; x_tok_lane_base!
-
+%include "q4_down_setup.inc"
     ; Fast 2-stage pipelined path for K == 512 (Qwen3.6-35B-A3B: 2 superblocks/expert)!
     S_ISETP_U32_I       CMP_EQ, P0, R58, 512, CTRL_YLD(13)
     S_BRA               .q4dn_gen, PRED_NP0, CTRL_ALU(5)
@@ -1758,6 +1696,12 @@ KERNEL k_moe_down_q4k_accum
 .q4_store:
     S_STG_E             R6, 0, R37, CTRL_ALU(6)
     FINISH
+
+%ifdef Q4_DOWN_PAIR
+%ifndef SASS_SM120
+%include "q4_down_pair.inc"
+%endif
+%endif
 
 ; ============================================================================
 ; 9. k_gemv_q6k_1w (4 Rows/CTA, 128 Threads, 48 Regs, Zero-I2FP, LM Head)

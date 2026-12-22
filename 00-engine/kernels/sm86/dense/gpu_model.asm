@@ -3020,6 +3020,26 @@ gpu_model_init:
     BAKE_LAYER_NORM [rel li_post_norm]
     jmp     .dec_ffn_disp
 .dec_post_norm_q8_1:
+%ifdef SASS_SM120
+%ifdef FUSE_NORM_Q4
+%ifndef Q4K_VEC
+    %define NORM_GU_ENABLED
+    extern k_norm_q4_gu
+    cmp     qword [rbx + CTX_DIM], 1024
+    jne     .dec_keep_norm
+    test    qword [rel li_post_norm], 15   ; LDG.E.128
+    jnz     .dec_keep_norm
+    cmp     dword [rel li_qc_gate], QCLASS_Q4K
+    jne     .dec_keep_norm
+    cmp     dword [rel li_qc_up], QCLASS_Q4K
+    jne     .dec_keep_norm
+    lea     rsi, [rel k_norm_q4_gu]
+    mov     r9d, 0x900                 ; 1280 shared bytes plus reserve
+    jmp     .dec_gu_slot
+.dec_keep_norm:
+%endif
+%endif
+%endif
     BAKE_LAYER_NORM_Q8_1 [rel li_post_norm]
 .dec_ffn_disp:
     mov     eax, [rel li_qc_gate]
@@ -3034,15 +3054,35 @@ gpu_model_init:
 %endif
 
     ; Fused Q4_K Gate, Up and SwiGLU. One warp handles each output row.
+%ifdef NORM_GU_ENABLED
+    lea     rsi, [rel k_matvec_swiglu_q4_k_q8_1]
+    mov     r9d, 0x400
+.dec_gu_slot:
+%endif
     mov     r14, [rbx + CTX_HIDDEN_DIM]
     mov     rdi, [rsp + 168]
+%ifndef NORM_GU_ENABLED
     lea     rsi, [rel k_matvec_swiglu_q4_k_q8_1]
+%endif
     lea     rdx, [r14 + 7]
     shr     rdx, 3
     mov     rcx, 256
     mov     r8d, 80
+%ifndef NORM_GU_ENABLED
     mov     r9d, 0x400
+%endif
     call    alloc_qmd_slot
+%ifdef NORM_GU_ENABLED
+    mov     rax, [rbp + GMOD_VA_X]
+    mov     [rdx + 0x1b8], rax
+    mov     rax, [rel li_post_norm]
+    mov     [rdx + 0x1c0], rax
+    mov     eax, [rbx + CTX_RMS_EPS]
+    mov     [rdx + 0x1c8], eax
+    mov     eax, [rbp + GMOD_INV_DIM]
+    mov     [rdx + 0x1cc], eax
+    %undef NORM_GU_ENABLED
+%endif
     mov     rax, [rbp + GMOD_VA_GATE]
     mov     [rdx + 0x160], rax
     mov     rax, [rel li_w_gate]

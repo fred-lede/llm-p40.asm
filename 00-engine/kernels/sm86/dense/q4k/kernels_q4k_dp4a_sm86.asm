@@ -716,21 +716,29 @@ k_matvec_q4_k_q8_1_4w:
 %endmacro
 
 align 256
-k_matvec_swiglu_q4_k_q8_1:
+%macro Q4_GU_SETUP 1
+%if %1
+    S_MOV_R             R0, R45, CTRL_ALU(1)
+%else
     S_S2R               R0, SR_TID_X, CTRL_WR(0, 4)
+%endif
     S_S2R               R1, SR_CTAID_X, CTRL_WR(1, 4)
     S_MOV_C0            R2,  0x178, CTRL_ALU(1)             ; M
     S_MOV_C0            R3,  0x17c, CTRL_ALU(1)             ; K
     S_MOV_C0            R4,  0x180, CTRL_ALU(1)             ; row_stride
     S_MOV_C0            R6,  0x168, CTRL_ALU(1)             ; w_gate_va
     S_MOV_C0            R7,  0x16c, CTRL_ALU(1)
+%if !%1
     S_MOV_C0            R8,  0x170, CTRL_ALU(1)             ; xq_va
     S_MOV_C0            R9,  0x174, CTRL_ALU(1)
+%endif
     S_MOV_C0            R14, 0x188, CTRL_ALU(1)             ; w_up_va
     S_MOV_C0            R15, 0x18c, CTRL_ALU(1)
+%if !%1
     S_MOV_C0            R12, 0x190, CTRL_ALU(1)             ; xds_va
     S_MOV_C0            R13, 0x194, CTRL_ALU(1)
     S_MOV_I             R21, 1, CTRL_ALU(1)
+%endif
     S_MOV_I             R29, F32_ZERO, CTRL_ALU(1)          ; acc_g
     S_MOV_I             R44, F32_ZERO, CTRL_ALU(4)          ; acc_u
 
@@ -738,8 +746,9 @@ k_matvec_swiglu_q4_k_q8_1:
     S_LOP3_I            R0, R0, 31, LOP3_AND, CTRL_ALU(6)
     S_IMAD_I            R1, R1, 8, R5, CTRL_ALU(6)
     S_ISETP_U32_R       CMP_GE, P0, R1, R2, CTRL_YLD(13)
+%if !%1
     S_EXIT              PRED_P0, CTRL_ALU(4)
-
+%endif
 
     S_IMAD_WIDE_U32_R   R6,  R1, R4, R6,  CTRL_ALU(1)       ; gate_blk
     S_IMAD_WIDE_U32_R   R14, R1, R4, R14, CTRL_ALU(6)       ; up_blk
@@ -754,14 +763,175 @@ k_matvec_swiglu_q4_k_q8_1:
 
     S_SHF_R_U32_I       R5,  R0, 3, CTRL_ALU(1)             ; c
     S_SHL_I R16, R0, 3, CTRL_ALU(6)
+%if %1
+    S_MOV_R R8, R16, CTRL_ALU(1)
+    S_SHL_I R12, R5, 4, CTRL_ALU(2)
+%else
     S_IMAD_WIDE_U32_I   R8,  R16, 1, R8, CTRL_ALU(1)
     S_IMAD_WIDE_U32_I   R12, R5, 16, R12, CTRL_ALU(2)
-
     S_SHF_R_U32_I       R3, R3, 8, CTRL_ALU(1)              ; n_blks
+%endif
     S_MOV_I             R2, 0x4b400000, CTRL_ALU(1)
     S_MOV_I             R4, F32_MAGIC_B0, CTRL_ALU(1)
     S_MOV_I             R5, F32_MAGIC_B1, CTRL_ALU(6)
 
+%endmacro
+
+%ifdef SASS_SM120
+%ifdef FUSE_NORM_Q4
+%ifndef Q4K_VEC
+; D=1024 only. One CTA normalizes the residual for its eight FFN rows.
+; c0[0x1b8] X, [0x1c0] norm weights, [0x1c8] epsilon, [0x1cc] 1/D.
+; Shared: 1024 paired bytes + 32 float2 scale/sum records.
+global k_norm_q4_gu
+k_norm_q4_gu:
+    S_S2R R45, SR_TID_X, CTRL_WR(0,1)
+    S_MOV_C0 R40, 0x1b8, CTRL_ALU(1)
+    S_MOV_C0 R41, 0x1bc, CTRL_ALU(1)
+    S_MOV_C0 R42, 0x1c0, CTRL_ALU(1)
+    S_MOV_C0 R43, 0x1c4, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R40, R45, 16, R40, CTRL_WAIT(1,1)
+    S_IMAD_WIDE_U32_I R42, R45, 16, R42, CTRL_ALU(5)
+    S_LDG_E_128 R32, R40, 0, CTRL_WR(3,2)
+    S_LDG_E_128 R36, R42, 0, CTRL_WR(4,2)
+    S_MOV_C0 R9, 0x1c8, CTRL_ALU(1)
+    S_MOV_C0 R13, 0x1cc, CTRL_ALU(1)
+    Q4_GU_SETUP 1
+
+    ; Prefetch all four blocks while normalizing. Out-of-range warps still
+    ; own part of the input and must reach the final CTA barrier.
+    %assign _blk 0
+    %rep 4
+        S_LDG_E_64 (R48+4*_blk), R6, _blk*32, CTRL_WR(1,2), PRED_NP0
+        S_LDG_E (R16+_blk), R10, _blk*128, CTRL_WR(1,2), PRED_NP0
+        S_LDG_E_64 (R50+4*_blk), R14, _blk*32, CTRL_WR(2,2), PRED_NP0
+        S_LDG_E (R64+_blk), R22, _blk*128, CTRL_WR(2,2), PRED_NP0
+        %assign _blk _blk+1
+    %endrep
+
+    S_ISETP_U32_I CMP_EQ, P5, R0, 0, CTRL_ALU(1)
+    S_SHF_R_U32_I R21, R45, 5, CTRL_ALU(1)
+    S_LOP3_I R30, R0, 7, LOP3_AND, CTRL_ALU(1)
+    S_FFMA_R R28, R32, R32, RZ, CTRL_WAIT(8,4)
+    S_SHL_I R21, R21, 2, CTRL_ALU(1)
+    S_FFMA_R R28, R33, R33, R28, CTRL_ALU(4)
+    S_SHL_I R31, R30, 2, CTRL_ALU(1)
+    S_FFMA_R R28, R34, R34, R28, CTRL_ALU(4)
+    S_ISETP_U32_I CMP_EQ, P4, R30, 0, CTRL_ALU(1)
+    S_FFMA_R R28, R35, R35, R28, CTRL_ALU(5)
+    %assign _d 16
+    %rep 5
+        S_SHFL_BFLY R20, R28, _d, CTRL_WR(0,2)
+        S_FADD_R R28, R28, R20, CTRL_WAIT(1,5)
+        %assign _d (_d >> 1)
+    %endrep
+    S_STS R21, 0, R28, CTRL_RD(5,2), PRED_P5
+    S_BAR_SYNC CTRL_WAIT(32,6)
+    S_LDS R28, R31, 0, CTRL_WR(0,2)
+    S_LOP3_I R46, R45, 0xfffffff8, LOP3_AND, CTRL_ALU(1)
+    S_SHL_I R21, R45, 2, CTRL_ALU(5)
+    Q8_PAIR_OFFSET R47,R20,R21
+    S_NOP CTRL_WAIT(1,1)
+    %assign _d 4
+    %rep 3
+        S_SHFL_BFLY R20, R28, _d, CTRL_WR(0,2)
+        S_FADD_R R28, R28, R20, CTRL_WAIT(1,5)
+        %assign _d (_d >> 1)
+    %endrep
+    S_FFMA_R R28, R28, R13, R9, CTRL_ALU(5)
+    S_MUFU MUFU_RSQ, R28, R28, CTRL_WR(0,2)
+    S_BAR_SYNC CTRL_WAIT(17,6) ; finish reading partials before reusing shared bytes
+
+    ; One lane retains four consecutive inputs. Eight lanes form a Q8_1
+    ; group. Keep the scalar XOR order 16,8,4 across lanes, then 2,1 locally.
+    S_FMUL_R R32, R32, R28, CTRL_ALU(1)
+    S_FMUL_R R33, R33, R28, CTRL_ALU(1)
+    S_FMUL_R R34, R34, R28, CTRL_ALU(1)
+    S_FMUL_R R35, R35, R28, CTRL_ALU(2)
+    S_FMUL_R R32, R32, R36, CTRL_ALU(1)
+    S_FMUL_R R33, R33, R37, CTRL_ALU(1)
+    S_FMUL_R R34, R34, R38, CTRL_ALU(1)
+    S_FMUL_R R35, R35, R39, CTRL_ALU(3)
+    S_FMAX_ABS_R R28, RZ, R32, CTRL_ALU(1)
+    S_FMAX_ABS_R R31, RZ, R34, CTRL_ALU(4)
+    S_FMAX_ABS_R R28, R28, R33, CTRL_ALU(1)
+    S_FMAX_ABS_R R31, R31, R35, CTRL_ALU(5)
+    S_FMAX_R R28, R28, R31, CTRL_ALU(1)
+    S_MOV_R R36, R32, CTRL_ALU(1)
+    S_MOV_R R37, R33, CTRL_ALU(1)
+    S_MOV_R R38, R34, CTRL_ALU(1)
+    S_MOV_R R39, R35, CTRL_ALU(2)
+    %assign _d 4
+    %rep 3
+        S_SHFL_BFLY R40, R36, _d, CTRL_WR(0,2)
+        S_SHFL_BFLY R41, R37, _d, CTRL_WR(3,2)
+        S_SHFL_BFLY R42, R38, _d, CTRL_WR(4,2)
+        S_SHFL_BFLY R43, R39, _d, CTRL_WR(5,2)
+        S_FADD_R R36, R36, R40, CTRL_WAIT(1,1)
+        S_SHFL_BFLY R31, R28, _d, CTRL_WR(0,2)
+        S_FADD_R R37, R37, R41, CTRL_WAIT(8,1)
+        S_FADD_R R38, R38, R42, CTRL_WAIT(16,1)
+        S_FADD_R R39, R39, R43, CTRL_WAIT(32,1)
+        S_FMAX_R R28, R28, R31, CTRL_WAIT(1,5)
+        %assign _d (_d >> 1)
+    %endrep
+    S_FADD_R R36, R36, R38, CTRL_ALU(1)
+    S_FADD_R R37, R37, R39, CTRL_ALU(1)
+    S_MUFU MUFU_RCP, R20, R28, CTRL_WR(0,2)
+    S_FMUL_I R30, R28, F32_INV_127, CTRL_ALU(1)
+    S_FSETP_R CMP_GT, P2, R28, RZ, CTRL_ALU(1)
+    S_FADD_R R36, R36, R37, CTRL_ALU(5)
+    S_F32_TO_F16_PACK R31, R36, R30, CTRL_ALU(6)
+    S_F16_TO_F32_H0 R40, R31, CTRL_ALU(1)
+    S_F16_TO_F32_H1 R41, R31, CTRL_ALU(1)
+    S_FMUL_I R20, R20, F32_127, CTRL_WAIT(1,5)
+    S_FMUL_I R41, R41, F32_EIGHTH, CTRL_ALU(1)
+    S_FSEL_R R20, R20, RZ, P2, CTRL_ALU(5)
+    S_STS_64 R46, 1024, R40, CTRL_RD(5,2), PRED_P4
+
+    S_FMUL_R R32, R32, R20, CTRL_ALU(1)
+    S_FMUL_R R33, R33, R20, CTRL_ALU(1)
+    S_FMUL_R R34, R34, R20, CTRL_ALU(1)
+    S_FMUL_R R35, R35, R20, CTRL_ALU(2)
+    S_F2I_S32_RN R32, R32, CTRL_WR_WAIT(0,32,2)
+    S_F2I_S32_RN R33, R33, CTRL_WR(3,2)
+    S_F2I_S32_RN R34, R34, CTRL_WR(4,2)
+    S_F2I_S32_RN R35, R35, CTRL_WR(5,2)
+    S_IMIN_S32_I R32, R32, 127, CTRL_WAIT(1,1)
+    S_IMIN_S32_I R33, R33, 127, CTRL_WAIT(8,1)
+    S_IMIN_S32_I R34, R34, 127, CTRL_WAIT(16,1)
+    S_IMIN_S32_I R35, R35, 127, CTRL_WAIT(32,2)
+    S_IMAX_S32_I R32, R32, -127, CTRL_ALU(1)
+    S_IMAX_S32_I R33, R33, -127, CTRL_ALU(1)
+    S_IMAX_S32_I R34, R34, -127, CTRL_ALU(1)
+    S_IMAX_S32_I R35, R35, -127, CTRL_ALU(3)
+    S_PRMT_I R32, R32, 0x4440, R33, CTRL_ALU(2)
+    S_PRMT_I R34, R34, 0x4440, R35, CTRL_ALU(5)
+    S_PRMT_I R32, R32, 0x5410, R34, CTRL_ALU(5)
+    S_STS R47, 0, R32, CTRL_RD(5,2)
+    S_BAR_SYNC CTRL_WAIT(32,6)
+    S_EXIT PRED_P0, CTRL_ALU(4)
+
+    %assign _base 0
+    %rep 2
+        S_LDS_64 R30, R8, (_base*256), CTRL_WR(3,2)
+        S_LDS_128 R32, R12, (1024+_base*64), CTRL_WR(4,2)
+        S_LDS_64 R46, R8, ((_base+1)*256), CTRL_WR(3,2)
+        S_LDS_128 R24, R12, (1024+(_base+1)*64), CTRL_WR(4,2)
+        %assign _h (R48+4*_base)
+        EMIT_Q4K_GATE_UP _h,(R16+_base),(_h+2),(R64+_base),R30,R32
+        EMIT_Q4K_GATE_UP (_h+4),(R17+_base),(_h+6),(R65+_base),R46,R24
+        %assign _base _base+2
+    %endrep
+    S_BRA k_matvec_swiglu_q4_k_q8_1.q4sw8_done, PRED_PT, CTRL_ALU(5)
+    %rep ((256-(($-$$) % 256)) % 256)/16
+        S_NOP CTRL_YLD(0)
+    %endrep
+%endif
+%endif
+%endif
+k_matvec_swiglu_q4_k_q8_1:
+    Q4_GU_SETUP 0
     S_ISETP_U32_I CMP_LT, P1, R3, 4, CTRL_YLD(13)
     S_BRA .q4gu_pair, PRED_P1, CTRL_ALU(5)
 .q4gu_four:

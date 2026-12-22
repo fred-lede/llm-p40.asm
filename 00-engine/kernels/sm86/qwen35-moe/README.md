@@ -56,6 +56,16 @@ later request. Without a checkpoint, prefill alone does not enable KV
 reuse. This is a pipe operation; HTTP requires a positive token limit.
 Run `make test-serve-replay` on Linux x86-64 without a GPU.
 
+## Paired Down projection
+
+On SM86, build with `make SASS_DEFINES=-DQ4_DOWN_PAIR` to share each
+activation load across two adjacent output rows for batches of 2–8 tokens,
+including two-token MTP verification. This requires Qwen4 routed Q4_K Down
+(top 8 of 256 experts, N=2048, K=512, 288 bytes per row) with a 16-byte
+aligned weight address. Single-token decode, other shapes, unaligned weights
+and the shared expert use the existing kernels. Run `make test-q4-down-pair`
+to compare output bits and activation reads against the stock kernel on CPU.
+
 ## Greedy pipe lookahead
 
 Build with `SASS_DEFINES=-DABI_AHEAD`. The engine can submit one more

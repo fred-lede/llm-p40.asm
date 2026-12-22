@@ -150,12 +150,27 @@ jobs:
         run: python3 -B -m unittest discover -s 00-engine/tools/sass-toolchain
       - name: Test functional SASS emulator against in-tree dense kernels
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-emu
+      - name: Compare fused SM120 RMSNorm and Q4_K Gate/Up in the emulator
+        run: |
+          # The in-tree object decoder has no SM120 forms. SHA from CUDA 12.9.1 redistrib.
+          archive=cuda_nvdisasm-linux-x86_64-12.9.88-archive
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -O "https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvdisasm/linux-x86_64/$archive.tar.xz"
+          echo "49296dd550e05434185a8588ec639f1325b2de413e2321ddd7e56c5182a476ff  $archive.tar.xz" | sha256sum -c -
+          tar -xJf "$archive.tar.xz" "$archive/bin/nvdisasm"
+          PATH="$RUNNER_TEMP/$archive/bin:$PATH" make -C "$GITHUB_WORKSPACE/00-engine/kernels/sm86/dense" test-norm-q4
       - name: Check SM120 decode verification scripts
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-decode-checks
       - name: Test SM120 PDL QMD v5 baker and relink boundary safety
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-pdl
       - name: Test SM120 prefill references (Chunkwise WY DeltaNet + MoE HMMA simulator)
         run: make -C 00-engine/kernels/sm86/qwen35-moe test-prefill-ref
+      - name: Assemble the op runtime's graph programs and read them back
+        run: make -C 00-engine/runtime/ops test-programs
+      - name: Probe malformed GGUFs with the op runtime (no GPU)
+        run: make -C 00-engine/runtime/ops test-probe
+      - name: Compare the op runtime's launch stream with asm-llm-gpu --kv-fp16 (no GPU)
+        run: make -C 00-engine/runtime/ops test-trace
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py
       - name: Test Tiny C and the bare-metal HTTP handler

@@ -29,6 +29,9 @@
 %define PFL_GGUF    1
 %define KQ_MIN_BATCH 16
 %define KQ_FX_BYTES (256 * 128 * 64 * 4) ; stream-K partial tiles (<= 256 CTAs)
+%ifdef Q4_DOWN_PAIR
+extern k_q4_down_pair
+%endif
 extern pack_prefill_gemm_tab, pack_prefill_gemm_n
 extern k_swiglu_quant_q8_batch
 extern k_mv_q4kg, k_mv_q5kg, k_swiglu_q8_1_vec, k_quant_q8_xs_batch, k_swiglu_quant_q8_xs_batch
@@ -6459,6 +6462,36 @@ emit_one_layer:
 %ifdef SASS_SM120
     OP_EX edi,rsi,128,62,1024
 %else
+%ifdef Q4_DOWN_PAIR
+    jne .down_selected              ; cmove preserves the Q4_K type check
+    cmp byte [is_qwen4],0
+    je .down_selected               ; only Qwen4 writes sx without a residual
+    mov rax,[batch]
+    sub rax,2
+    cmp rax,6                       ; unsigned: only batches 2..8
+    ja .down_selected
+    cmp qword [experts],256
+    jne .down_selected
+    cmp dword [rcx+tensor.experts],256
+    jne .down_selected
+    cmp qword [topk],8
+    jne .down_selected
+    cmp qword [dim],2048
+    jne .down_selected
+    cmp qword [ffwidth],512
+    jne .down_selected
+    cmp dword [rcx+tensor.n],2048
+    jne .down_selected
+    cmp dword [rcx+tensor.k],512
+    jne .down_selected
+    cmp qword [rcx+tensor.row],288
+    jne .down_selected
+    test byte [args+0x00],15        ; effective ED address, including tensor offset
+    jnz .down_selected
+    mov edi,k_q4_down_pair
+    shr rsi,1                       ; four warps, eight rows per CTA
+.down_selected:
+%endif
     OP_EX edi,rsi,128,64,1024
 %endif
     jmp .moe_shared

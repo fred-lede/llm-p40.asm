@@ -211,5 +211,14 @@ test-rms-pack:
 	nm -n $(pack_dir)/kernels_sm86.o > $(pack_dir)/k.nm
 	python3 -B check_rms_pack.py $(pack_dir)/k.dis $(pack_dir)/k.nm
 
+.PHONY: test-norm-q4
+test-norm-q4: pack_dir = $(BUILD)/norm-q4
+test-norm-q4:
+	$(MAKE) BUILD=$(pack_dir) SASS_DEFINES="-DSASS_SM120 -DFUSE_NORM_Q4" all
+	objcopy -O binary -j .rodata $(pack_dir)/kernels_sm86.o $(pack_dir)/k.bin
+	nvdisasm -b SM120 -raw $(pack_dir)/k.bin > $(pack_dir)/k.dis
+	nm -n $(pack_dir)/kernels_sm86.o > $(pack_dir)/k.nm
+	python3 -B check_norm_q4.py $(pack_dir)/k.dis $(pack_dir)/k.nm
+
 clean:
 	rm -rf $(BUILD)
