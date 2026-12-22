@@ -1,0 +1,48 @@
+//
+// k_copy_last_x — SM61 (GP102 / Tesla P40).
+// Semantics: copy the last batch row of the prefill PX buffer into the decode
+// x buffer. Flat 1-D: idx = ctaid*256+tid; B = state[+16] (u32);
+// dst[idx] = src[(B-1)*dim + idx].
+// Params (c[0x0] base 0x140, sm70 c0 order): 0x140 dst_x u64, 0x148 src_px u64,
+//   0x150 state u64 (+16 = B), 0x158 dim u32.
+// grid = ceil(dim/256), block = 256.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_copy_last_x(
+    .param .u64 p_dst,
+    .param .u64 p_src,
+    .param .u64 p_state,
+    .param .u32 p_dim)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<8>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %rd0, [p_dst];
+    ld.param.u64 %rd1, [p_src];
+    ld.param.u64 %rd2, [p_state];
+    ld.param.u32 %r0,  [p_dim];
+
+    mov.u32  %r1, %tid.x;
+    mov.u32  %r2, %ctaid.x;
+    mul.lo.u32 %r3, %r2, 256;
+    add.u32  %r4, %r3, %r1;              // idx
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 exit;
+
+    ld.u32   %r5, [%rd2 + 16];           // B
+    sub.u32  %r6, %r5, 1;                // last_b
+    mul.lo.u32 %r7, %r6, %r0;            // last_b * dim
+    add.u32  %r7, %r7, %r4;              // src idx
+    cvt.u64.u32 %rd3, %r7;
+    mul.wide.u32 %rd4, %r4, 4;
+    add.s64  %rd5, %rd1, %rd3;
+    ld.global.f32 %f0, [%rd5];
+    add.s64  %rd6, %rd0, %rd4;
+    st.global.f32 [%rd6], %f0;
+    exit;
+}

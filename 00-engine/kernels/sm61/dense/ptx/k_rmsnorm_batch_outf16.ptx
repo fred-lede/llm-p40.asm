@@ -1,0 +1,171 @@
+//
+// k_rmsnorm_batch_outf16 — SM61 (GP102 / Tesla P40).
+// Semantics: per-row (grid = B, block = 256) RMSNorm of in_x row b, output f16.
+// Same reduction as k_rmsnorm (thread partial fma, stride 1024 floats; warp
+// butterfly 16..1; warp0 reduces 8 partials 4,2,1; rsqrt.approx(fma(total,
+// inv_dim, eps))); pass 2 out_f16[b*dim+i] = f16((x*r)*w), i = tid, tid+256, ...
+// Params: 0x140 out_f16 u64, 0x148 in_x u64, 0x150 norm_w u64, 0x158 state u64
+//   (unused, ABI parity), 0x160 dim u32 (mult 4), 0x164 eps f32, 0x168 inv f32.
+// grid = B, block = 256, shmem 36 B.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_rmsnorm_batch_outf16(
+    .param .u64 p_out,
+    .param .u64 p_x,
+    .param .u64 p_w,
+    .param .u64 p_state,
+    .param .u32 p_dim,
+    .param .f32 p_eps,
+    .param .f32 p_inv)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+    .reg .b16 %h<4>;
+    .shared .align 4 .f32 smem[9];
+
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u64 %rd2, [p_w];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.f32 %f0,  [p_eps];
+    ld.param.f32 %f1,  [p_inv];
+
+    mov.u32  %r1, %tid.x;
+    shr.u32  %r2, %r1, 5;                // warp
+    and.b32  %r3, %r1, 31;               // lane
+    mov.u32  %r4, %ctaid.x;              // b
+
+    // row base: x + b*dim; out base: out + b*dim (f16 elems). norm_w is a
+    // single shared [dim] vector (no per-row offset).
+    mul.wide.u32 %rd3, %r4, %r0;
+    shl.b64  %rd3, %rd3, 2;
+    add.s64  %rd1, %rd1, %rd3;
+    mul.wide.u32 %rd4, %r4, %r0;
+    add.s64  %rd0, %rd0, %rd4;
+
+    // --- pass 1: thread partial ss over x[base + 4t + j], base += 1024 ---
+    mov.f32  %f2, 0f00000000;
+    mov.u32  %r5, 0;
+Lsum:
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 bra Lsum_done;
+    mov.u32  %r6, %r5;
+    add.u32  %r6, %r6, %r1;
+    shl.b32  %r6, %r6, 2;                // idx = (base + t) * 4
+    add.u32  %r7, %r6, 0;
+    setp.lt.u32 %p1, %r7, %r0;
+    @!%p1 bra Lj1;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.s64  %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lj1:
+    add.u32  %r7, %r6, 1;
+    setp.lt.u32 %p1, %r7, %r0;
+    @!%p1 bra Lj2;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.s64  %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lj2:
+    add.u32  %r7, %r6, 2;
+    setp.lt.u32 %p1, %r7, %r0;
+    @!%p1 bra Lj3;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.s64  %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lj3:
+    add.u32  %r7, %r6, 3;
+    setp.lt.u32 %p1, %r7, %r0;
+    @!%p1 bra Lnext;
+    mul.wide.u32 %rd5, %r7, 4;
+    add.s64  %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lnext:
+    add.u32  %r5, %r5, 1024;
+    bra Lsum;
+Lsum_done:
+
+    // --- warp butterfly (16,8,4,2,1) ---
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 16, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 8, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 4, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 2, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 1, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+
+    setp.eq.u32 %p2, %r3, 0;
+    @!%p2 bra Lbar1;
+    mul.wide.u32 %rd5, %r2, 4;
+    st.shared.f32 [%rd5], %f2;
+Lbar1:
+    bar.sync 0;
+
+    // --- warp 0: reduce 8 warp sums (4,2,1) → smem[32] ---
+    setp.ne.u32 %p2, %r2, 0;
+    @%p2 bra Lout;
+    setp.lt.u32 %p3, %r3, 8;
+    @!%p3 bra Lzero;
+    mul.wide.u32 %rd5, %r3, 4;
+    ld.shared.f32 %f2, [%rd5];
+    bra Lred;
+Lzero:
+    mov.f32  %f2, 0f00000000;
+Lred:
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 4, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 2, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 1, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    setp.eq.u32 %p3, %r3, 0;
+    @!%p3 bra Lbar2;
+    st.shared.f32 [smem+32], %f2;
+Lbar2:
+Lout:
+    bar.sync 0;
+    ld.shared.f32 %f4, [smem+32];
+    fma.rn.f32 %f5, %f4, %f1, %f0;
+    rsqrt.approx.f32 %f6, %f5;           // r
+
+    // --- pass 2: out_f16[b*dim+i] = f16((x[i]*r)*w[i]) ---
+    mov.u32  %r8, %r1;
+Loloop:
+    setp.ge.u32 %p4, %r8, %r0;
+    @%p4 bra Lodone;
+    mul.wide.u32 %rd5, %r8, 4;
+    add.s64  %rd6, %rd1, %rd5;
+    ld.global.f32 %f3, [%rd6];
+    add.s64  %rd7, %rd2, %rd5;
+    ld.global.f32 %f7, [%rd7];
+    mul.f32  %f3, %f3, %f6;
+    mul.f32  %f3, %f3, %f7;
+    cvt.rn.f16.f32 %h0, %f3;
+    cvt.u64.u32 %rd5, %r8;
+    shl.b64  %rd5, %rd5, 1;
+    add.s64  %rd6, %rd0, %rd5;
+    st.global.u16 [%rd6], %h0;
+    add.u32  %r8, %r8, 256;
+    bra Loloop;
+Lodone:
+    exit;
+}

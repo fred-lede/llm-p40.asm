@@ -1,0 +1,50 @@
+//
+// k_swiglu_vec — SM61 (GP102 / Tesla P40).
+// Semantics: in-place gate = silu(gate) * up, 1 element/thread.
+// silu(g) = g * rcp(1 + ex2(clamp(-g*log2e, -80, 80))).
+// Params: 0x140 gate u64 (in/out), 0x148 up u64, 0x150 H u32.
+// grid = ceil(H/256), block = 256.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_swiglu_vec(
+    .param .u64 p_gate,
+    .param .u64 p_up,
+    .param .u32 p_h)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<6>;
+    .reg .b64 %rd<6>;
+    .reg .f32 %f<6>;
+
+    ld.param.u64 %rd0, [p_gate];
+    ld.param.u64 %rd1, [p_up];
+    ld.param.u32 %r0,  [p_h];
+
+    mov.u32  %r1, %tid.x;
+    mov.u32  %r2, %ctaid.x;
+    mul.lo.u32 %r3, %r2, 256;
+    add.u32  %r4, %r3, %r1;              // i
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 exit;
+
+    mul.wide.u32 %rd2, %r4, 4;
+    add.s64  %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];           // g
+    add.s64  %rd4, %rd1, %rd2;
+    ld.global.f32 %f1, [%rd4];           // u
+    // silu(g)
+    neg.f32  %f2, %f0;
+    mul.f32  %f2, %f2, 0f3fb8aa3b;       // -g * log2e
+    max.f32  %f2, %f2, 0fc2a00000;       // clamp -80
+    min.f32  %f2, %f2, 0f42a00000;       // clamp 80
+    ex2.approx.f32 %f2, %f2;
+    add.f32  %f2, %f2, 0f3f800000;       // 1 + e
+    rcp.approx.f32 %f2, %f2;             // sigmoid
+    mul.f32  %f2, %f0, %f2;              // g * sigmoid
+    mul.f32  %f2, %f2, %f1;              // * up
+    st.global.f32 [%rd3], %f2;
+    exit;
+}

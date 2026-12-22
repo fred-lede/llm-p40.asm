@@ -48,4 +48,8 @@ k_fused_qk_rope_gqa:
     K_FUSED_QK_ROPE_GQA_SASS
 k_smoke:
     K_SMOKE_SASS
+
+; Task 4 (brief Step 2): batched-prefill kernels + stubs, one object pack
+%include "kernels_prefill_sm61.asm"
+
 sass_kernels_end:

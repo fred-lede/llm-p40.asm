@@ -1,0 +1,71 @@
+//
+// k_embed_batch — SM61 (GP102 / Tesla P40).
+// Semantics: batched Q8_0 embedding lookup. Per thread:
+//   idx = ctaid.x*256+tid; if idx >= dim exit; tok = prompt_ids[ctaid.y];
+//   out[b*dim+idx] = f32(s8 @ emb + tok*row_stride + idx) * f32(f16 scale).
+// sm70's thread-0 state debug mirror (c0 0x180/0x184/0x188) is dropped.
+// Params: 0x140 emb u64, 0x148 out_px u64, 0x150 prompt_ids u64 (u32[B]),
+//   0x158 dim u32, 0x15c row_stride u32.
+// grid = (ceil(dim/256), B), block = 256.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_embed_batch(
+    .param .u64 p_emb,
+    .param .u64 p_out,
+    .param .u64 p_ids,
+    .param .u32 p_dim,
+    .param .u32 p_stride)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<4>;
+    .reg .b16 %h<4>;
+
+    ld.param.u64 %rd0, [p_emb];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u64 %rd2, [p_ids];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.u32 %r1,  [p_stride];
+
+    mov.u32  %r2, %tid.x;
+    mov.u32  %r3, %ctaid.x;
+    mul.lo.u32 %r4, %r3, 256;
+    add.u32  %r5, %r4, %r2;              // idx
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 exit;
+
+    mov.u32  %r6, %ctaid.y;              // b
+    mul.wide.u32 %rd3, %r6, 4;
+    add.s64  %rd4, %rd2, %rd3;
+    ld.global.u32 %r7, [%rd4];           // tok
+    cvt.u64.u32 %rd5, %r7;
+    cvt.u64.u32 %rd6, %r1;
+    mul.lo.u64 %rd5, %rd5, %rd6;         // tok * row_stride
+    add.s64  %rd7, %rd0, %rd5;           // row base
+
+    shr.u32  %r8, %r5, 5;
+    mul.lo.u32 %r8, %r8, 2;
+    add.u32  %r9, %r0, %r8;              // dim + (idx>>5)*2
+
+    cvt.u64.u32 %rd8, %r5;
+    add.s64  %rd9, %rd7, %rd8;
+    ld.global.s8 %h0, [%rd9];
+    cvt.rn.f32.s8 %f0, %h0;
+    cvt.u64.u32 %rd8, %r9;
+    add.s64  %rd9, %rd7, %rd8;
+    ld.global.u16 %h1, [%rd9];
+    cvt.f32.f16 %f1, %h1;
+    mul.f32  %f2, %f0, %f1;
+
+    // out[b*dim + idx]
+    mul.lo.u32 %r10, %r6, %r0;
+    add.u32  %r11, %r10, %r5;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.s64  %rd9, %rd1, %rd3;
+    st.global.f32 [%rd9], %f2;
+    exit;
+}

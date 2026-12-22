@@ -50,6 +50,28 @@ SIZES = {"k_embed_dequant": 448, "k_rmsnorm": 3712, "k_matvec_q8_0": 1664,
          "k_matvec_swiglu_q8_0": 2688, "k_fused_qk_rope_gqa": 6528,
          "k_smoke": 128}
 
+# Task 4: parse the declared SASS streams straight out of the committed
+# .inc files so the object's bytes can be checked against the source of
+# truth (macro words), not just a size table. Spans may include 256-byte
+# alignment padding after the declared stream (prefill kernels).
+def declared_streams():
+    """(streams, stub): {kernel_name: bytes} from the K_*_SASS macros of the
+    committed .incs; stub = the shared EXIT-only stream (None if absent)."""
+    import re
+    streams, stub = {}, None
+    for inc in ("sass_sm61.inc", "sass_prefill_sm61.inc"):
+        text = (HERE / inc).read_text()
+        for m in re.finditer(r"%macro (K_\w+?)_SASS 0\n(.*?)%endmacro", text, re.S):
+            macro, body = m.group(1), m.group(2)
+            data = b"".join(int(w, 16).to_bytes(8, "little")
+                            for w in re.findall(r"dq (0x[0-9a-fA-F]{16})", body))
+            if macro == "K_STUB":
+                stub = data
+            elif data:
+                # macro group is e.g. "K_QK_NORM_ROPE_KV_BATCH" (no _SASS)
+                streams["k_" + macro[len("K_"):].lower()] = data
+    return streams, stub
+
 GATE_MSG = "hardware gate deferred (GR ctxgen blocker, see task-2-report.md)"
 GPU_OK = os.environ.get("SM61_GPU_GATE_OK") == "1"
 
@@ -66,10 +88,53 @@ class KernelPackTests(unittest.TestCase):
     @unittest.skipUnless((BUILD / "kernels_sm61.o").exists(),
                          "run `make` first (make test-core does)")
     def test_all_kernels_present_and_sized(self):
+        # Spans are >= the declared stream size: task-4 kernels are followed
+        # by 256B alignment padding (align 256 before the next k_* label).
+        # The EXACT byte contract is enforced by
+        # test_streams_match_declared_macros against the committed .inc macros.
         ks = kernel_bytes()
         for name in SIZES:
             self.assertIn(name, ks)
-            self.assertEqual(len(ks[name]), SIZES[name], name)
+            self.assertGreaterEqual(len(ks[name]), SIZES[name], name)
+            self.assertEqual(len(ks[name]) % 8, 0, name)
+
+    @unittest.skipUnless((BUILD / "kernels_sm61.o").exists(),
+                         "run `make` first (make test-core does)")
+    def test_streams_match_declared_macros(self):
+        """Each object span begins with the exact byte stream the committed
+        .inc macros declare (spans may carry 256B alignment padding after)."""
+        streams, stub = declared_streams()
+        self.assertTrue(streams)
+        ks = kernel_bytes()
+        checked = 0
+        for name, data in streams.items():
+            if name not in ks:
+                continue
+            self.assertEqual(ks[name][:len(data)], data, name)
+            self.assertGreaterEqual(len(ks[name]), len(data), name)
+            checked += 1
+        if stub is not None:
+            # every stub symbol's span starts with the stub stream; alias
+            # pairs share one address, and read_image de-dups same-address
+            # symbols (nm order decides which name survives) -> accept either
+            stub_groups = [
+                ("k_rmsnorm_quant_q8_batch",), ("k_quant_q8_batch",),
+                ("k_swiglu_quant_q8_batch",), ("k_gemm_imma_q8_0",),
+                ("k_gemm_imma_64x128_q8_0",), ("k_gemm_imma_16x16_sk4_q8_0",),
+                ("k_causal_gqa_hmma_batch",), ("k_causal_gqa_hmma_batch_f16",),
+                ("k_causal_gqa_hmma_batch_outf16",),
+                ("k_causal_gqa_hmma_batch_f16_outf16",),
+                ("k_gemm_q8_0_hmma_sm70",),
+                ("k_gemm_q4_k_hmma_sm86", "k_gemm_q4_k_hmma_64x128"),
+                ("k_gemm_q6_k_hmma_sm86", "k_gemm_q6_k_hmma_64x128"),
+            ]
+            for group in stub_groups:
+                names = [n for n in group if n in ks]
+                self.assertTrue(names, "no stub symbol of %s in object" % (group,))
+                for name in names:
+                    self.assertEqual(ks[name][:len(stub)], stub, name)
+                checked += 1
+        self.assertGreaterEqual(checked, len(streams))
 
     @unittest.skipUnless((BUILD / "kernels_sm61.o").exists(),
                          "run `make` first (make test-core does)")

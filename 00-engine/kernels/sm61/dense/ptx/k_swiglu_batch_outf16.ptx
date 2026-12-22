@@ -1,0 +1,118 @@
+//
+// k_swiglu_batch_outf16 — SM61 (GP102 / Tesla P40).
+// Semantics: like k_swiglu_batch_f32 but sources gate/up are f32 read at
+// b*ld+idx (ld = source leading dim param) and the output is f16 at
+// b*H+idx (4 f16 = 8 B per thread via two f16x2 packs).
+// silu(g) = g * rcp(1 + ex2(clamp(-g*log2e, -80, 80))).
+// Params: 0x140 out_f16 u64, 0x148 gate u64, 0x150 up u64, 0x158 H u32,
+//   0x15c ld u32 (source leading dim, elements).
+// grid = (ceil(H/1024), B), block = 256. H multiple of 4.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_swiglu_batch_outf16(
+    .param .u64 p_out,
+    .param .u64 p_gate,
+    .param .u64 p_up,
+    .param .u32 p_h,
+    .param .u32 p_ld)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<12>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<12>;
+    .reg .b16 %h<12>;
+
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_gate];
+    ld.param.u64 %rd2, [p_up];
+    ld.param.u32 %r0,  [p_h];
+    ld.param.u32 %r1,  [p_ld];
+
+    mov.u32  %r2, %tid.x;
+    mov.u32  %r3, %ctaid.x;
+    mul.lo.u32 %r4, %r3, 256;
+    add.u32  %r4, %r4, %r2;
+    shl.b32  %r4, %r4, 2;                // idx (4-wide)
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 exit;
+
+    mov.u32  %r5, %ctaid.y;              // b
+    // source elem = b*ld + idx (f32), out elem = b*H + idx (f16)
+    mul.lo.u32 %r6, %r5, %r1;
+    add.u32  %r6, %r6, %r4;              // src idx
+    mul.lo.u32 %r7, %r5, %r0;
+    add.u32  %r7, %r7, %r4;              // dst idx (elements)
+    cvt.u64.u32 %rd3, %r6;
+    mul.wide.u32 %rd4, %r6, 4;
+    add.s64  %rd5, %rd1, %rd4;
+    add.s64  %rd6, %rd2, %rd4;
+    cvt.u64.u32 %rd3, %r7;
+    shl.b64  %rd4, %rd3, 1;              // dst byte offset
+    add.s64  %rd7, %rd0, %rd4;
+
+    ld.global.f32 %f0, [%rd5];
+    ld.global.f32 %f1, [%rd6];
+    neg.f32  %f2, %f0;
+    mul.f32  %f2, %f2, 0f3fb8aa3b;
+    max.f32  %f2, %f2, 0fc2a00000;
+    min.f32  %f2, %f2, 0f42a00000;
+    ex2.approx.f32 %f2, %f2;
+    add.f32  %f2, %f2, 0f3f800000;
+    rcp.approx.f32 %f2, %f2;
+    mul.f32  %f2, %f0, %f2;
+    mul.f32  %f3, %f2, %f1;
+    cvt.rn.f16.f32 %h0, %f3;
+
+    add.s64  %rd5, %rd5, 4;
+    add.s64  %rd6, %rd6, 4;
+    ld.global.f32 %f0, [%rd5];
+    ld.global.f32 %f1, [%rd6];
+    neg.f32  %f2, %f0;
+    mul.f32  %f2, %f2, 0f3fb8aa3b;
+    max.f32  %f2, %f2, 0fc2a00000;
+    min.f32  %f2, %f2, 0f42a00000;
+    ex2.approx.f32 %f2, %f2;
+    add.f32  %f2, %f2, 0f3f800000;
+    rcp.approx.f32 %f2, %f2;
+    mul.f32  %f2, %f0, %f2;
+    mul.f32  %f3, %f2, %f1;
+    cvt.rn.f16.f32 %h1, %f3;
+
+    add.s64  %rd5, %rd5, 4;
+    add.s64  %rd6, %rd6, 4;
+    ld.global.f32 %f0, [%rd5];
+    ld.global.f32 %f1, [%rd6];
+    neg.f32  %f2, %f0;
+    mul.f32  %f2, %f2, 0f3fb8aa3b;
+    max.f32  %f2, %f2, 0fc2a00000;
+    min.f32  %f2, %f2, 0f42a00000;
+    ex2.approx.f32 %f2, %f2;
+    add.f32  %f2, %f2, 0f3f800000;
+    rcp.approx.f32 %f2, %f2;
+    mul.f32  %f2, %f0, %f2;
+    mul.f32  %f3, %f2, %f1;
+    cvt.rn.f16.f32 %h2, %f3;
+
+    add.s64  %rd5, %rd5, 4;
+    add.s64  %rd6, %rd6, 4;
+    ld.global.f32 %f0, [%rd5];
+    ld.global.f32 %f1, [%rd6];
+    neg.f32  %f2, %f0;
+    mul.f32  %f2, %f2, 0f3fb8aa3b;
+    max.f32  %f2, %f2, 0fc2a00000;
+    min.f32  %f2, %f2, 0f42a00000;
+    ex2.approx.f32 %f2, %f2;
+    add.f32  %f2, %f2, 0f3f800000;
+    rcp.approx.f32 %f2, %f2;
+    mul.f32  %f2, %f0, %f2;
+    mul.f32  %f3, %f2, %f1;
+    cvt.rn.f16.f32 %h3, %f3;
+
+    mov.b32  %r8, {%h0, %h1};
+    mov.b32  %r9, {%h2, %h3};
+    st.global.v2.b32 [%rd7], {%r8, %r9};
+    exit;
+}

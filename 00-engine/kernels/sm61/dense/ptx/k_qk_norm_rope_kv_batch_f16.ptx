@@ -1,0 +1,198 @@
+//
+// k_qk_norm_rope_kv_batch — SM61 (GP102 / Tesla P40).
+// Semantics (= sm70 kernels_prefill_sm70.asm:130-352, CACHE_HALF=0, BIAS=0):
+// one warp per (head, token). h < n_heads: RMSNorm(q_norm) + RoPE in-place on
+// pqkv[b, h*128]. h >= n_heads (kh = h-n_heads): RMSNorm(k_norm) + RoPE on K,
+// store RoPE'd K -> k_cache[kh, start_pos+b], copy V -> v_cache[kh, ...].
+// Lane l covers head-row elements {l, l+32, l+64, l+96}; RoPE pairs
+// (l, l+64) via cos/sin[pos*64+l] and (l+32, l+96) via cos/sin[pos*64+l+32]
+// (NeoX split-half). ss = ((v0*v0 + v1*v1) + v2*v2) + v3*v3 (mul then 3 fma),
+// warp butterfly 16..1; rrms = rsqrt(fma(ss, inv_hdim, eps)); v = (v*rrms)*nw.
+// qk_norm param != 0 enables the norm (else RoPE only).
+// Params (sm70 c0 order 0x160..0x1b8): pqkv, q_norm, k_norm, k_cache, v_cache,
+//   cos, sin, state(+20=start_pos), qkv_dim, n_heads, n_kv_heads,
+//   kv_head_stride, rms_eps, inv_hdim, qk_norm(u32).
+// grid = (n_heads+n_kv_heads, B), block = 32.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_qk_norm_rope_kv_batch_f16(
+    .param .u64 p_pqkv,
+    .param .u64 p_qnorm,
+    .param .u64 p_knorm,
+    .param .u64 p_kcache,
+    .param .u64 p_vcache,
+    .param .u64 p_cos,
+    .param .u64 p_sin,
+    .param .u64 p_state,
+    .param .u32 p_qkv_dim,
+    .param .u32 p_n_heads,
+    .param .u32 p_n_kv,
+    .param .u32 p_kv_stride,
+    .param .f32 p_eps,
+    .param .f32 p_inv,
+    .param .u32 p_qknorm)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<24>;
+    .reg .b16 %h<8>;
+    .reg .b64 %rd<20>;
+    .reg .f32 %f<24>;
+
+    ld.param.u64 %rd0, [p_pqkv];
+    ld.param.u64 %rd1, [p_qnorm];
+    ld.param.u64 %rd2, [p_knorm];
+    ld.param.u64 %rd3, [p_kcache];
+    ld.param.u64 %rd4, [p_vcache];
+    ld.param.u64 %rd5, [p_cos];
+    ld.param.u64 %rd6, [p_sin];
+    ld.param.u64 %rd7, [p_state];
+    ld.param.u32 %r0,  [p_qkv_dim];
+    ld.param.u32 %r1,  [p_n_heads];
+    ld.param.u32 %r2,  [p_n_kv];
+    ld.param.u32 %r3,  [p_kv_stride];
+    ld.param.f32 %f0,  [p_eps];
+    ld.param.f32 %f1,  [p_inv];
+    ld.param.u32 %r4,  [p_qknorm];
+
+    mov.u32  %r5, %tid.x;                 // lane
+    mov.u32  %r6, %ctaid.x;               // h
+    mov.u32  %r7, %ctaid.y;               // b
+    ld.u32   %r8, [%rd7 + 20];            // start_pos
+    add.u32  %r9, %r8, %r7;               // pos
+
+    // pqkv_tok = pqkv + (b*qkv_dim)*4
+    mul.lo.u32 %r10, %r7, %r0;
+    cvt.u64.u32 %rd8, %r10;
+    shl.b64  %rd8, %rd8, 2;
+    add.s64  %rd9, %rd0, %rd8;
+
+    // cos/sin: idx = pos*64 + lane (c0 @ +0, c1 @ +128 bytes)
+    mul.lo.u32 %r11, %r9, 64;
+    add.u32  %r11, %r11, %r5;
+    cvt.u64.u32 %rd10, %r11;
+    shl.b64  %rd10, %rd10, 2;
+    add.s64  %rd11, %rd5, %rd10;
+    ld.global.f32 %f2, [%rd11];           // c0
+    ld.global.f32 %f3, [%rd11 + 128];     // c1
+    add.s64  %rd12, %rd6, %rd10;
+    ld.global.f32 %f4, [%rd12];           // s0
+    ld.global.f32 %f5, [%rd12 + 128];     // s1
+
+    setp.ge.u32 %p0, %r6, %r1;            // P0 = h >= n_heads (KV head)
+
+    // vec = pqkv_tok + (h*128 + lane)*4
+    mul.lo.u32 %r12, %r6, 128;
+    add.u32  %r12, %r12, %r5;
+    cvt.u64.u32 %rd13, %r12;
+    shl.b64  %rd13, %rd13, 2;
+    add.s64  %rd14, %rd9, %rd13;
+
+    ld.global.f32 %f6,  [%rd14];          // v0 (elem lane)
+    ld.global.f32 %f7,  [%rd14 + 128];    // v1 (elem lane+32)
+    ld.global.f32 %f8,  [%rd14 + 256];    // v2 (elem lane+64)
+    ld.global.f32 %f9,  [%rd14 + 384];    // v3 (elem lane+96)
+
+    setp.eq.u32 %p1, %r4, 0;
+    @%p1 bra Lno_norm;
+    // norm weight: q_norm (Q head) or k_norm (KV head)
+    mov.b64  %rd15, %rd1;
+    @%p0 mov.b64 %rd15, %rd2;
+    cvt.u64.u32 %rd16, %r5;
+    shl.b64  %rd16, %rd16, 2;
+    add.s64  %rd15, %rd15, %rd16;
+    ld.global.f32 %f10, [%rd15];          // nw0
+    ld.global.f32 %f11, [%rd15 + 128];    // nw1
+    ld.global.f32 %f12, [%rd15 + 256];    // nw2
+    ld.global.f32 %f13, [%rd15 + 384];    // nw3
+
+    mul.f32  %f14, %f6, %f6;
+    fma.rn.f32 %f14, %f7, %f7, %f14;
+    fma.rn.f32 %f14, %f8, %f8, %f14;
+    fma.rn.f32 %f14, %f9, %f9, %f14;
+    mov.b32 %r13, %f14;
+    shfl.sync.bfly.b32 %r14, %r13, 16, 31, -1;
+    mov.b32 %f15, %r14;  add.f32 %f14, %f14, %f15;
+    mov.b32 %r13, %f14;
+    shfl.sync.bfly.b32 %r14, %r13, 8, 31, -1;
+    mov.b32 %f15, %r14;  add.f32 %f14, %f14, %f15;
+    mov.b32 %r13, %f14;
+    shfl.sync.bfly.b32 %r14, %r13, 4, 31, -1;
+    mov.b32 %f15, %r14;  add.f32 %f14, %f14, %f15;
+    mov.b32 %r13, %f14;
+    shfl.sync.bfly.b32 %r14, %r13, 2, 31, -1;
+    mov.b32 %f15, %r14;  add.f32 %f14, %f14, %f15;
+    mov.b32 %r13, %f14;
+    shfl.sync.bfly.b32 %r14, %r13, 1, 31, -1;
+    mov.b32 %f15, %r14;  add.f32 %f14, %f14, %f15;
+    fma.rn.f32 %f14, %f14, %f1, %f0;      // ss*inv + eps
+    rsqrt.approx.f32 %f14, %f14;          // rrms
+    mul.f32  %f6,  %f6, %f14;
+    mul.f32  %f6,  %f6, %f10;
+    mul.f32  %f7,  %f7, %f14;
+    mul.f32  %f7,  %f7, %f11;
+    mul.f32  %f8,  %f8, %f14;
+    mul.f32  %f8,  %f8, %f12;
+    mul.f32  %f9,  %f9, %f14;
+    mul.f32  %f9,  %f9, %f13;
+Lno_norm:
+    // RoPE: o0 = v0*c0 - v2*s0; o2 = v0*s0 + v2*c0;
+    //       o1 = v1*c1 - v3*s1; o3 = v1*s1 + v3*c1
+    mul.f32  %f15, %f6, %f2;              // v0*c0
+    mul.f32  %f16, %f8, %f4;              // v2*s0
+    sub.f32  %f17, %f15, %f16;            // o0
+    mul.f32  %f18, %f6, %f4;              // v0*s0
+    fma.rn.f32 %f19, %f8, %f2, %f18;      // o2 = v2*c0 + v0*s0
+    mul.f32  %f20, %f7, %f3;              // v1*c1
+    mul.f32  %f21, %f9, %f5;              // v3*s1
+    sub.f32  %f22, %f20, %f21;            // o1
+    mul.f32  %f23, %f7, %f5;              // v1*s1
+    mul.f32  %f15, %f9, %f3;              // v3*c1
+    fma.rn.f32 %f15, %f9, %f3, %f23;      // o3
+
+    @%p0 bra Lkv;
+    // Q head: store back in place
+    st.global.f32 [%rd14], %f17;
+    st.global.f32 [%rd14 + 128], %f22;
+    st.global.f32 [%rd14 + 256], %f19;
+    st.global.f32 [%rd14 + 384], %f15;
+    exit;
+Lkv:
+    // kh = h - n_heads; koff = kh*stride + pos*512 + lane*4
+    sub.u32  %r15, %r6, %r1;              // kh
+    mul.lo.u32 %r16, %r15, %r3;
+    mul.lo.u32 %r17, %r9, 256;
+    add.u32  %r16, %r16, %r17;
+    mul.lo.u32 %r17, %r5, 2;
+    add.u32  %r16, %r16, %r17;
+    cvt.u64.u32 %rd8, %r16;
+    add.s64  %rd9, %rd3, %rd8;            // &k_cache[kh,pos,lane]
+    add.s64  %rd10, %rd4, %rd8;           // &v_cache[kh,pos,lane]
+    cvt.rn.f16.f32 %h0, %f17;
+    cvt.rn.f16.f32 %h1, %f22;
+    cvt.rn.f16.f32 %h2, %f19;
+    cvt.rn.f16.f32 %h3, %f15;
+    st.global.u16 [%rd9], %h0;
+    st.global.u16 [%rd9 + 64], %h1;
+    st.global.u16 [%rd9 + 128], %h2;
+    st.global.u16 [%rd9 + 192], %h3;
+    // V = pqkv_tok + n_kv*512 bytes (+ elements (n_heads+n_kv+kh)*128+lane ...)
+    mul.lo.u32 %r18, %r2, 512;
+    cvt.u64.u32 %rd11, %r18;
+    add.s64  %rd12, %rd14, %rd11;
+    ld.global.f32 %f6,  [%rd12];
+    ld.global.f32 %f7,  [%rd12 + 128];
+    ld.global.f32 %f8,  [%rd12 + 256];
+    ld.global.f32 %f9,  [%rd12 + 384];
+    cvt.rn.f16.f32 %h0, %f6;
+    cvt.rn.f16.f32 %h1, %f7;
+    cvt.rn.f16.f32 %h2, %f8;
+    cvt.rn.f16.f32 %h3, %f9;
+    st.global.u16 [%rd10], %h0;
+    st.global.u16 [%rd10 + 64], %h1;
+    st.global.u16 [%rd10 + 128], %h2;
+    st.global.u16 [%rd10 + 192], %h3;
+    exit;
+}
