@@ -1,0 +1,148 @@
+//
+// k_matvec_q8_0 — SM61 (GP102 / Tesla P40).
+// Semantics (reference_sm61.matvec): one warp per row (row = ctaid*4 + warp);
+// each pass p, lane l takes the 8 int8 weights at 256p + 8l and the FP16 scale
+// s[8p + (l>>2)]; two partial sums a (even j) and b (odd j) alternate over the
+// 8 products; acc = fma((a + b), scale, acc). Warp butterfly (16,8,4,2,1);
+// add_res adds the old y last. Q8_0 planar row: K int8 then K/32 FP16 scales.
+// Params: 0x140 y u64, 0x148 w u64, 0x150 x u64, 0x158 M u32, 0x15c K u32,
+//         0x160 row_stride u32, 0x164 add_res u32.
+// grid = ceil(M/4), block = 128.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_matvec_q8_0(
+    .param .u64 p_y,
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u32 p_m,
+    .param .u32 p_k,
+    .param .u32 p_stride,
+    .param .u32 p_addres)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<24>;
+    .reg .b16 %h<12>;
+
+    ld.param.u64 %rd0, [p_y];
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_x];
+    ld.param.u32 %r0,  [p_m];
+    ld.param.u32 %r1,  [p_k];
+    ld.param.u32 %r2,  [p_stride];
+    ld.param.u32 %r3,  [p_addres];
+
+    mov.u32  %r4, %tid.x;
+    shr.u32  %r5, %r4, 5;                // warp
+    and.b32  %r6, %r4, 31;               // lane
+    mov.u32  %r7, %ctaid.x;
+    mul.lo.u32 %r8, %r7, 4;
+    add.u32  %r9, %r8, %r5;              // row
+    setp.ge.u32 %p0, %r9, %r0;
+    @%p0 exit;
+
+    // row base of the Q8_0 matrix; x base
+    mul.wide.u32 %rd3, %r9, %r2;         // row * row_stride (u64)
+    add.s64  %rd4, %rd1, %rd3;           // w row
+    mov.u32  %r10, %r6;
+    shl.b32  %r10, %r10, 3;              // lane * 8
+
+    mov.f32  %f0, 0f00000000;            // acc
+    mov.u32  %r11, 0;                    // p (pass)
+    shr.u32  %r18, %r1, 8;               // passes = K / 256
+Lpass_body:
+    // col = 256p + 8l
+    mov.u32  %r12, %r11;
+    shl.b32  %r12, %r12, 8;
+    add.u32  %r13, %r12, %r10;           // col
+    // q bytes at w row + col .. +7
+    cvt.u64.u32 %rd5, %r13;
+    add.s64  %rd5, %rd4, %rd5;
+    ld.global.s8 %h0, [%rd5+0];
+    ld.global.s8 %h1, [%rd5+1];
+    ld.global.s8 %h2, [%rd5+2];
+    ld.global.s8 %h3, [%rd5+3];
+    ld.global.s8 %h4, [%rd5+4];
+    ld.global.s8 %h5, [%rd5+5];
+    ld.global.s8 %h6, [%rd5+6];
+    ld.global.s8 %h7, [%rd5+7];
+    cvt.rn.f32.s8 %f1, %h0;
+    cvt.rn.f32.s8 %f2, %h1;
+    cvt.rn.f32.s8 %f3, %h2;
+    cvt.rn.f32.s8 %f4, %h3;
+    cvt.rn.f32.s8 %f5, %h4;
+    cvt.rn.f32.s8 %f6, %h5;
+    cvt.rn.f32.s8 %f7, %h6;
+    cvt.rn.f32.s8 %f8, %h7;
+    // x at 4*col
+    mul.wide.u32 %rd6, %r13, 4;
+    add.s64  %rd7, %rd2, %rd6;
+    ld.global.f32 %f9,  [%rd7+0];
+    ld.global.f32 %f10, [%rd7+4];
+    ld.global.f32 %f11, [%rd7+8];
+    ld.global.f32 %f12, [%rd7+12];
+    ld.global.f32 %f13, [%rd7+16];
+    ld.global.f32 %f14, [%rd7+20];
+    ld.global.f32 %f15, [%rd7+24];
+    ld.global.f32 %f16, [%rd7+28];
+    // a = even products, b = odd
+    mul.f32  %f17, %f1, %f9;             // a = q0*x0
+    mul.f32  %f18, %f2, %f10;            // b = q1*x1
+    fma.rn.f32 %f17, %f3, %f11, %f17;    // a += q2*x2
+    fma.rn.f32 %f18, %f4, %f12, %f18;    // b += q3*x3
+    fma.rn.f32 %f17, %f5, %f13, %f17;
+    fma.rn.f32 %f18, %f6, %f14, %f18;
+    fma.rn.f32 %f17, %f7, %f15, %f17;
+    fma.rn.f32 %f18, %f8, %f16, %f18;
+    // scale: w row + K + (8p + (lane>>2))*2
+    shl.b32  %r15, %r11, 3;
+    shr.u32  %r14, %r6, 2;
+    add.u32  %r15, %r15, %r14;
+    shl.b32  %r15, %r15, 1;
+    add.u32  %r15, %r15, %r1;            // K + (8p + lane>>2)*2
+    cvt.u64.u32 %rd8, %r15;
+    add.s64  %rd8, %rd4, %rd8;
+    ld.global.u16 %h8, [%rd8];
+    cvt.f32.f16 %f19, %h8;
+    add.f32  %f20, %f17, %f18;           // a + b
+    fma.rn.f32 %f0, %f20, %f19, %f0;     // acc
+    add.u32  %r11, %r11, 1;
+    setp.ge.u32 %p1, %r11, %r18;         // passes done?
+    @%p1 bra Lpass_done;
+    bra Lpass_body;
+Lpass_done:
+
+    // --- warp butterfly (16,8,4,2,1) ---
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 16, 31, -1;
+    mov.b32 %f21, %r17;  add.f32 %f0, %f0, %f21;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 8, 31, -1;
+    mov.b32 %f21, %r17;  add.f32 %f0, %f0, %f21;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 4, 31, -1;
+    mov.b32 %f21, %r17;  add.f32 %f0, %f0, %f21;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 2, 31, -1;
+    mov.b32 %f21, %r17;  add.f32 %f0, %f0, %f21;
+    mov.b32 %r16, %f0;
+    shfl.sync.bfly.b32 %r17, %r16, 1, 31, -1;
+    mov.b32 %f21, %r17;  add.f32 %f0, %f0, %f21;
+
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 bra Lstore;
+    mul.wide.u32 %rd9, %r9, 4;
+    add.s64  %rd10, %rd0, %rd9;
+    setp.eq.u32 %p3, %r3, 0;
+    @!%p3 bra Lnoadd;
+    ld.global.f32 %f22, [%rd10];
+    add.f32  %f0, %f0, %f22;
+Lnoadd:
+    st.global.f32 [%rd10], %f0;
+Lstore:
+    exit;
+}

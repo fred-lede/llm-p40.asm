@@ -1,0 +1,157 @@
+//
+// k_rmsnorm — SM61 (GP102 / Tesla P40).
+// Semantics (reference_sm61.rmsnorm): thread t sums x[4t..4t+3], then +1024 stride,
+// one FMA each; warp butterfly (16,8,4,2,1); warp 0 reduces the 8 warp sums (4,2,1);
+// r = rsqrt(fma(total, inv_dim, eps)); out[i] = (x[i] * r) * w[i].
+// Params: 0x140 out u64, 0x148 in u64, 0x150 w u64, 0x158 dim u32, 0x15c eps f32, 0x160 inv_dim f32.
+// grid = 1, block = 256, shmem = 36 B (8 warp sums + total).
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_rmsnorm(
+    .param .u64 p_out,
+    .param .u64 p_x,
+    .param .u64 p_w,
+    .param .u32 p_dim,
+    .param .f32 p_eps,
+    .param .f32 p_inv)
+{
+    .reg .pred %p<5>;
+    .reg .b32 %r<14>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<8>;
+    .shared .align 4 .f32 smem[9];
+
+    ld.param.u64 %rd0, [p_out];
+    ld.param.u64 %rd1, [p_x];
+    ld.param.u64 %rd2, [p_w];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.f32 %f0,  [p_eps];
+    ld.param.f32 %f1,  [p_inv];
+
+    mov.u32  %r1, %tid.x;
+    shr.u32  %r2, %r1, 5;                // warp
+    and.b32  %r3, %r1, 31;               // lane
+
+    // --- thread partial sums: ss = fma(v, v, ss) over x[base + 4t + j] ---
+    mov.f32  %f2, 0f00000000;            // ss
+    mov.u32  %r4, 0;                     // base
+Lsum:
+    setp.ge.u32 %p0, %r4, %r0;
+    @%p0 bra Lsum_done;
+    mov.u32  %r5, %r4;
+    add.u32  %r5, %r5, %r1;
+    shl.b32  %r5, %r5, 2;                // idx = (base + t) * 4
+    add.u32  %r6, %r5, 0;
+    setp.lt.u32 %p1, %r6, %r0;
+    @!%p1 bra Lj1;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.s64  %rd4, %rd1, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lj1:
+    add.u32  %r6, %r5, 1;
+    setp.lt.u32 %p1, %r6, %r0;
+    @!%p1 bra Lj2;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.s64  %rd4, %rd1, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lj2:
+    add.u32  %r6, %r5, 2;
+    setp.lt.u32 %p1, %r6, %r0;
+    @!%p1 bra Lj3;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.s64  %rd4, %rd1, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lj3:
+    add.u32  %r6, %r5, 3;
+    setp.lt.u32 %p1, %r6, %r0;
+    @!%p1 bra Lnext;
+    mul.wide.u32 %rd3, %r6, 4;
+    add.s64  %rd4, %rd1, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    fma.rn.f32 %f2, %f3, %f3, %f2;
+Lnext:
+    add.u32  %r4, %r4, 1024;
+    bra Lsum;
+Lsum_done:
+
+    // --- warp butterfly (16,8,4,2,1) ---
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 16, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 8, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 4, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 2, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 1, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+
+    setp.eq.u32 %p2, %r3, 0;
+    @!%p2 bra Lbar1;
+    mul.wide.u32 %rd3, %r2, 4;
+    st.shared.f32 [%rd3], %f2;           // smem[warp]
+Lbar1:
+    bar.sync 0;
+
+    // --- warp 0: reduce the 8 warp sums with (4,2,1) ---
+    setp.ne.u32 %p2, %r2, 0;
+    @%p2 bra Lout;                      // warps 1..7 idle until the broadcast
+    setp.lt.u32 %p3, %r3, 8;
+    @!%p3 bra Lzero;
+    mul.wide.u32 %rd3, %r3, 4;
+    ld.shared.f32 %f2, [%rd3];           // v = smem[lane]
+    bra Lred;
+Lzero:
+    mov.f32  %f2, 0f00000000;            // lanes 8..31 carry 0 (harmless in add)
+Lred:
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 4, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 2, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    mov.b32 %r6, %f2;
+    shfl.sync.bfly.b32 %r7, %r6, 1, 31, -1;
+    mov.b32 %f3, %r7;  add.f32 %f2, %f2, %f3;
+    setp.eq.u32 %p3, %r3, 0;
+    @!%p3 bra Lbar2;
+    st.shared.f32 [smem+32], %f2;        // total
+Lbar2:
+Lout:
+    bar.sync 0;
+    ld.shared.f32 %f4, [smem+32];        // total (all threads)
+    fma.rn.f32 %f5, %f4, %f1, %f0;       // total * inv_dim + eps
+    rsqrt.approx.f32 %f6, %f5;           // r
+
+    // --- out[i] = (x[i] * r) * w[i], i = tid, tid+256, ... ---
+    mov.u32  %r8, %r1;
+Loloop:
+    setp.ge.u32 %p4, %r8, %r0;
+    @%p4 bra Lodone;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.s64  %rd4, %rd1, %rd3;
+    ld.global.f32 %f3, [%rd4];
+    add.s64  %rd5, %rd2, %rd3;
+    ld.global.f32 %f7, [%rd5];
+    mul.f32  %f3, %f3, %f6;
+    mul.f32  %f3, %f3, %f7;
+    add.s64  %rd6, %rd0, %rd3;
+    st.global.f32 [%rd6], %f3;
+    add.u32  %r8, %r8, 256;
+    bra Loop2;
+Loop2:
+    bra Loloop;
+Lodone:
+    exit;
+}
