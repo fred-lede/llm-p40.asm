@@ -14,14 +14,18 @@ from codec import Control, assemble, encode, instructions
 from hazards import audit
 from images import inventory, read_image
 import kepler
+import pascal
 
-ARCHES = ["SM37", "SM70", "SM86", "SM89"]
+ARCHES = ["SM37", "SM61", "SM70", "SM86", "SM89"]
 
 
 def differential(image, arch, executable):
     """Use only the schedule from raw bytes; rebuild operands from NVIDIA's text."""
     if arch == "SM37":
         kepler.differential(image.data, image.path, executable)
+        return
+    if arch == "SM61":
+        pascal.differential(image.data, image.path, executable)
         return
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "code.bin"
@@ -58,11 +62,27 @@ def verify_kepler(image, oracle=None):
                 counts={}, findings=[], audit="not available for SM37")
 
 
+def verify_pascal(image, oracle=None):
+    """Round trip and nvdisasm check. SM61 carries an 8-byte control word before
+    the instruction(s) it controls (RESEARCH.md §3); the scheduling audit does
+    not apply — control words stay opaque."""
+    ops = list(pascal.instructions(image.data))
+    if pascal.assemble("\n".join(op.text() for op in ops)) != image.data:
+        raise ValueError(f"{image.path}: textual round trip lost instruction bits")
+    if oracle:
+        pascal.differential(image.data, image.path, oracle)
+    return dict(path=str(image.path), kernels=len(image.entries), slots=len(ops),
+                roundtrip_bytes=len(image.data), nvdisasm=bool(oracle),
+                counts={}, findings=[], audit="not available for SM61")
+
+
 def verify(image, arch, oracle=None):
     if not image.data:
         raise ValueError(f"{image.path}: empty SASS image")
     if arch == "SM37":
         return verify_kepler(image, oracle)
+    if arch == "SM61":
+        return verify_pascal(image, oracle)
     ops = list(instructions(image.data, arch=arch))
     source = "\n".join(op.text(arch) for op in ops)
     if assemble(source, arch=arch) != image.data:
@@ -96,7 +116,9 @@ def main():
     args = p.parse_args()
     if args.command == "asm":
         source = args.input.read_text()
-        code = kepler.assemble(source) if args.arch == "SM37" else assemble(source, arch=args.arch)
+        code = (kepler.assemble(source) if args.arch == "SM37"
+                else pascal.assemble(source) if args.arch == "SM61"
+                else assemble(source, arch=args.arch))
         args.output.write_bytes(code)
         return 0
     if args.command == "dis":
@@ -104,6 +126,7 @@ def main():
         if image is None:
             raise ValueError(f"{args.input}: no embedded SASS")
         decoded = (kepler.instructions(image.data) if args.arch == "SM37"
+                   else pascal.instructions(image.data) if args.arch == "SM61"
                    else instructions(image.data, arch=args.arch))
         output = "".join(i.text(args.arch) + "\n" for i in decoded)
         if args.output:
