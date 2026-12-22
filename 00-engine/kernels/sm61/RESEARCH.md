@@ -29,11 +29,19 @@ Class IDs (open-gpu-doc unless noted; 580-driver copy in parens where checked):
 | Class | ID | Source |
 |---|---|---|
 | PASCAL_CHANNEL_GPFIFO_A | 0xC06F | `classes/host/clc06f.h:42` (580: `/usr/src/nvidia-580.196.07/nvidia-uvm/clc06f.h:43`) |
-| PASCAL_COMPUTE_A | 0xC0C0 | `classes/compute/clc0c0.h:31` |
+| PASCAL_COMPUTE_A | 0xC0C0 | `classes/compute/clc0c0.h:31` (A-series = GP100 only) |
 | PASCAL_DMA_COPY_A | 0xC0B5 | `classes/dma-copy/clc0b5.h:33` (580: `clc0b5.h:33` per earlier grep) |
-| PASCAL_A (generic pre-Volta 3D class; informational only — GP102 uses the C06F/C0C0/C0B5 IDs above) | 0xC097 | `classes/3d/clc097.h:32` (verified: `#define PASCAL_A 0xC097`) |
-| PASCAL_B / PASCAL_COMPUTE_B | 0xC197 / 0xC1C0 | `classes/3d/clc197.h:32` / `classes/compute/clc1c0.h:31` (B-series; GP102/P40 is A-series — informational only) |
+| PASCAL_A (generic pre-Volta 3D class; informational only — GP102 uses the C06F channel + B-series IDs above) | 0xC097 | `classes/3d/clc097.h:32` (verified: `#define PASCAL_A 0xC097`) |
+| PASCAL_B / PASCAL_COMPUTE_B | 0xC197 / 0xC1C0 | `classes/3d/clc197.h:32` / `classes/compute/clc1c0.h:31` (B-series — GP102/GP104/GP106 are B-series; GP102/P40 compute = PASCAL_COMPUTE_B 0xC1C0 per nouveau `nvkm/engine/gr/gp102.c:125-129` sclass `{-1, -1, PASCAL_COMPUTE_B}`) |
 | USERMODE_A | 0xC361 = Volta+ ONLY | no USERMODE class exists for Pascal (grep of open-gpu-doc `classes/` finds USERMODE only under c361/c461/c561/c661/c761) |
+
+Series mapping (corrected 2026-12-22): GP100 = A-series (PASCAL_COMPUTE_A
+0xC0C0); GP102/GP104/GP106 = B-series (PASCAL_COMPUTE_B 0xC1C0 — citations:
+`classes/compute/clc1c0.h:31`, nouveau `nvkm/engine/gr/gp102.c:125-129`).
+Consequence: the observed `NV_ERR_NOT_SUPPORTED` (0x56) on attaching 0xC0C0
+to the GP102 compute channel (task-2 report, E-series runs) is CORRECT
+expected behavior — GP102 is not A-series; 0xC1C0 allocates OK on this
+machine's GP102GL.
 
 Compute-channel methods — NVC0C0 offsets are IDENTICAL to NVC3C0 (Volta) for
 everything the repo uses (verified side by side):
@@ -99,11 +107,14 @@ Deltas Task 2 must handle (§1 findings):
 7. **WORK_SUBMIT_TOKEN is Volta-only** (NVC36F ctrlc36f.h:79; `nvrm.asm:1344`
    and `:1432` call NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN) → remove
    token machinery for Pascal (b3 finding).
-8. **GP102 is disabled in open RM** (`open-gpu-kernel-modules`
-   `src/common/inc/swref/.../rmconfig.h:135` per b3 grep) — irrelevant to the
-   host (proprietary 580 driver is what runs), but explains why no GP102-
-   specific code exists upstream; Pascal values come from the generic
-   Pascal-era (C06F/C0C0/C0B5) headers.
+8. **GP102 is outside the open driver's supported matrix (Turing+)**
+   (`open-gpu-kernel-modules` `src/common/inc/swref/.../rmconfig.h:135` per b3
+   grep) — irrelevant to the host (proprietary 580 driver is what runs). The
+   tree nevertheless ships Pascal arch code incl. the GP102 FIFO HAL
+   `src/nvidia/src/kernel/gpu/fifo/arch/pascal/kernel_fifo_gp102.c` (runqueue
+   rules :84-116, SCG rule :52-59) and
+   `src/nvidia/src/kernel/gpu/mem_sys/arch/pascal/kern_mem_sys_gp102.c`;
+   Pascal values come from the generic Pascal-era (C06F/C0C0/C0B5) headers.
 
 ## §2 QMD — PASCAL_COMPUTE_A (0xC0C0), NVC0C0 QMD layouts
 
