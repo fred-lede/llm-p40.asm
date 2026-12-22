@@ -1,0 +1,218 @@
+//
+// k_argmax_p1 — SM61 (GP102 / Tesla P40).
+// Semantics (reference_sm61.argmax_blocks): grid 64, block 256. Thread t of
+// block b reads logits[4n..4n+3] for n = 256b + t, then n + 16384, ...; its
+// best is the largest value, smallest index on ties, NaN skipped (a NaN never
+// compares greater). Warp butterfly (16,8,4,2,1) on (value, index) pairs,
+// warp 0 reduces the 8 block winners (4,2,1); block b writes scratch[4b]
+// (value) and scratch[256 + 4b] (index); a block with nothing above -inf
+// keeps (-inf, 0). vocab_size is a multiple of 4.
+// Params: 0x140 logits u64, 0x148 scratch u64, 0x150 vocab_size u32.
+// grid = 64, block = 256, shmem = 64 B.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_argmax_p1(
+    .param .u64 p_logits,
+    .param .u64 p_scratch,
+    .param .u32 p_vocab)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<8>;
+    .shared .align 4 .b32 smem[16];      // [0..7] values, [8..15] indices
+
+    ld.param.u64 %rd0, [p_logits];
+    ld.param.u64 %rd1, [p_scratch];
+    ld.param.u32 %r0,  [p_vocab];
+
+    mov.u32  %r1, %tid.x;
+    shr.u32  %r2, %r1, 5;                // warp
+    and.b32  %r3, %r1, 31;               // lane
+    mov.u32  %r4, %ctaid.x;              // b
+
+    mul.lo.u32 %r5, %r4, 256;
+    add.u32  %r6, %r5, %r1;              // n
+    shl.b32  %r7, %r6, 2;                // base = 4n
+    mov.f32  %f0, 0fFF800000;            // bv = -inf
+    mov.u32  %r8, 0;                     // bi
+
+Lscan:
+    setp.ge.u32 %p0, %r7, %r0;
+    @%p0 bra Lscan_done;
+    // j = 0..3
+    add.u32  %r9, %r7, 0;
+    setp.lt.u32 %p1, %r9, %r0;
+    @!%p1 bra Lj1;
+    mul.wide.u32 %rd2, %r9, 4;
+    add.s64  %rd3, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    setp.gt.f32 %p2, %f1, %f0;
+    @!%p2 bra Lj1;
+    mov.f32  %f0, %f1;
+    mov.u32  %r8, %r9;
+Lj1:
+    add.u32  %r9, %r7, 1;
+    setp.lt.u32 %p1, %r9, %r0;
+    @!%p1 bra Lj2;
+    mul.wide.u32 %rd2, %r9, 4;
+    add.s64  %rd3, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    setp.gt.f32 %p2, %f1, %f0;
+    @!%p2 bra Lj2;
+    mov.f32  %f0, %f1;
+    mov.u32  %r8, %r9;
+Lj2:
+    add.u32  %r9, %r7, 2;
+    setp.lt.u32 %p1, %r9, %r0;
+    @!%p1 bra Lj3;
+    mul.wide.u32 %rd2, %r9, 4;
+    add.s64  %rd3, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    setp.gt.f32 %p2, %f1, %f0;
+    @!%p2 bra Lj3;
+    mov.f32  %f0, %f1;
+    mov.u32  %r8, %r9;
+Lj3:
+    add.u32  %r9, %r7, 3;
+    setp.lt.u32 %p1, %r9, %r0;
+    @!%p1 bra Lnext;
+    mul.wide.u32 %rd2, %r9, 4;
+    add.s64  %rd3, %rd0, %rd2;
+    ld.global.f32 %f1, [%rd3];
+    setp.gt.f32 %p2, %f1, %f0;
+    @!%p2 bra Lnext;
+    mov.f32  %f0, %f1;
+    mov.u32  %r8, %r9;
+Lnext:
+    add.u32  %r7, %r7, 65536;            // 4 * 16384
+    bra Lscan;
+Lscan_done:
+
+    // --- warp butterfly (16,8,4,2,1) on (bv, bi) ---
+    mov.b32 %r9, %f0;
+    shfl.sync.bfly.b32 %r10, %r9, 16, 31, -1;
+    mov.b32 %f1, %r10;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r10, %r8, 16, 31, -1;
+    setp.lt.u32 %p4, %r10, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r10;
+    mov.b32 %r9, %f0;
+    shfl.sync.bfly.b32 %r10, %r9, 8, 31, -1;
+    mov.b32 %f1, %r10;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r10, %r8, 8, 31, -1;
+    setp.lt.u32 %p4, %r10, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r10;
+    mov.b32 %r9, %f0;
+    shfl.sync.bfly.b32 %r10, %r9, 4, 31, -1;
+    mov.b32 %f1, %r10;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r10, %r8, 4, 31, -1;
+    setp.lt.u32 %p4, %r10, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r10;
+    mov.b32 %r9, %f0;
+    shfl.sync.bfly.b32 %r10, %r9, 2, 31, -1;
+    mov.b32 %f1, %r10;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r10, %r8, 2, 31, -1;
+    setp.lt.u32 %p4, %r10, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r10;
+    mov.b32 %r9, %f0;
+    shfl.sync.bfly.b32 %r10, %r9, 1, 31, -1;
+    mov.b32 %f1, %r10;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r10, %r8, 1, 31, -1;
+    setp.lt.u32 %p4, %r10, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r10;
+
+    // publish this warp's winner (lane 0 only)
+    setp.ne.u32 %p6, %r3, 0;
+    @%p6 bra Lbar;
+    shl.b32  %r10, %r2, 2;               // warp * 4
+    cvt.u64.u32 %rd4, %r10;
+    st.shared.f32 [%rd4], %f0;
+    add.u32  %r10, %r10, 32;
+    cvt.u64.u32 %rd4, %r10;
+    st.shared.b32 [%rd4], %r8;
+Lbar:
+    bar.sync 0;
+
+    // warp 0 reduces the 8 block winners (4,2,1); lanes 8-31 never mix in.
+    setp.ne.u32 %p7, %r2, 0;
+    @%p7 bra Ldone;
+    setp.ge.u32 %p1, %r3, 8;
+    @%p1 bra Lbfly;
+    shl.b32  %r9, %r3, 2;
+    cvt.u64.u32 %rd4, %r9;
+    ld.shared.f32 %f0, [%rd4];
+    add.u32  %r9, %r9, 32;
+    cvt.u64.u32 %rd4, %r9;
+    ld.shared.b32 %r8, [%rd4];
+Lbfly:
+    mov.b32 %r10, %f0;
+    shfl.sync.bfly.b32 %r9, %r10, 4, 31, -1;
+    mov.b32 %f1, %r9;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r9, %r8, 4, 31, -1;
+    setp.lt.u32 %p4, %r9, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r9;
+    mov.b32 %r10, %f0;
+    shfl.sync.bfly.b32 %r9, %r10, 2, 31, -1;
+    mov.b32 %f1, %r9;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r9, %r8, 2, 31, -1;
+    setp.lt.u32 %p4, %r9, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r9;
+    mov.b32 %r10, %f0;
+    shfl.sync.bfly.b32 %r9, %r10, 1, 31, -1;
+    mov.b32 %f1, %r9;
+    setp.gt.f32 %p2, %f1, %f0;
+    setp.eq.f32 %p3, %f1, %f0;
+    shfl.sync.bfly.b32 %r9, %r8, 1, 31, -1;
+    setp.lt.u32 %p4, %r9, %r8;
+    or.pred  %p5, %p3, %p4;
+    or.pred  %p2, %p2, %p5;
+    @%p2 mov.f32 %f0, %f1;
+    @%p2 mov.u32 %r8, %r9;
+
+    setp.ne.u32 %p6, %r3, 0;
+    @%p6 bra Ldone;
+    mul.wide.u32 %rd5, %r4, 4;           // 4 * b
+    add.s64  %rd6, %rd1, %rd5;
+    st.global.f32 [%rd6], %f0;           // scratch[4b]
+    st.global.u32 [%rd6 + 256], %r8;     // scratch[256 + 4b]
+Ldone:
+    exit;
+}

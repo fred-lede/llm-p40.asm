@@ -1,0 +1,111 @@
+//
+// k_argmax_p2 — SM61 (GP102 / Tesla P40).
+// Semantics (reference_sm61.argmax): block 32; lane l compares the four
+// per-64-block partial winners: va=[scratch+4l]/ia=[scratch+1024+4l],
+// vb=[scratch+128+4l]/ib=[scratch+1152+4l]; b wins on vb>va or (vb==va and
+// ib<ia). Warp butterfly (16,8,4,2,1) on (value, index) pairs; lane 0 writes
+// state+8 (u32 index). scratch layout (from k_argmax_p1): block b's winner at
+// scratch[4b] value / scratch[256+4b] index; p1 grid 64 → 64 winners; p2 lanes
+// read winners for blocks b and b+64... (lane l covers partials 2l, 2l+1 per
+// reference argmax: reads scratch[4l], scratch[128+4l] with idx scratch[1024+4l],
+// scratch[1152+4l]). Params: 0x140 scratch u64, 0x148 state u64.
+// grid = 1, block = 32.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_argmax_p2(
+    .param .u64 p_scratch,
+    .param .u64 p_state)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<8>;
+    .reg .f32 %f<8>;
+
+    ld.param.u64 %rd0, [p_scratch];
+    ld.param.u64 %rd1, [p_state];
+    mov.u32  %r1, %tid.x;                // lane 0..31
+
+    // va/ia
+    mul.wide.u32 %rd2, %r1, 4;
+    add.s64  %rd3, %rd0, %rd2;
+    ld.global.f32 %f0, [%rd3];           // scratch[4l]
+    ld.global.b32 %r2, [%rd3 + 1024];    // scratch[1024+4l]
+    // vb/ib
+    ld.global.f32 %f1, [%rd3 + 128];     // scratch[128+4l]
+    ld.global.b32 %r3, [%rd3 + 1152];    // scratch[1152+4l]
+
+    // take b on (vb>va) or (vb==va and ib<ia)
+    setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p2, %f1, %f0;
+    setp.lt.u32 %p3, %r3, %r2;
+    and.pred %p4, %p2, %p3;
+    or.pred  %p1, %p1, %p4;
+    @%p1 mov.f32 %f0, %f1;
+    @%p1 mov.u32 %r2, %r3;
+
+    // butterfly (16,8,4,2,1) on (value, index) pairs
+    mov.b32 %r5, %f0;
+    shfl.sync.bfly.b32 %r4, %r5, 16, 31, -1;
+    mov.b32 %f1, %r4;
+    setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p2, %f1, %f0;
+    shfl.sync.bfly.b32 %r5, %r2, 16, 31, -1;
+    setp.lt.u32 %p3, %r5, %r2;
+    and.pred %p4, %p2, %p3;
+    or.pred  %p1, %p1, %p4;
+    @%p1 mov.f32 %f0, %f1;
+    @%p1 mov.u32 %r2, %r5;
+    mov.b32 %r5, %f0;
+    shfl.sync.bfly.b32 %r4, %r5, 8, 31, -1;
+    mov.b32 %f1, %r4;
+    setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p2, %f1, %f0;
+    shfl.sync.bfly.b32 %r5, %r2, 8, 31, -1;
+    setp.lt.u32 %p3, %r5, %r2;
+    and.pred %p4, %p2, %p3;
+    or.pred  %p1, %p1, %p4;
+    @%p1 mov.f32 %f0, %f1;
+    @%p1 mov.u32 %r2, %r5;
+    mov.b32 %r5, %f0;
+    shfl.sync.bfly.b32 %r4, %r5, 4, 31, -1;
+    mov.b32 %f1, %r4;
+    setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p2, %f1, %f0;
+    shfl.sync.bfly.b32 %r5, %r2, 4, 31, -1;
+    setp.lt.u32 %p3, %r5, %r2;
+    and.pred %p4, %p2, %p3;
+    or.pred  %p1, %p1, %p4;
+    @%p1 mov.f32 %f0, %f1;
+    @%p1 mov.u32 %r2, %r5;
+    mov.b32 %r5, %f0;
+    shfl.sync.bfly.b32 %r4, %r5, 2, 31, -1;
+    mov.b32 %f1, %r4;
+    setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p2, %f1, %f0;
+    shfl.sync.bfly.b32 %r5, %r2, 2, 31, -1;
+    setp.lt.u32 %p3, %r5, %r2;
+    and.pred %p4, %p2, %p3;
+    or.pred  %p1, %p1, %p4;
+    @%p1 mov.f32 %f0, %f1;
+    @%p1 mov.u32 %r2, %r5;
+    mov.b32 %r5, %f0;
+    shfl.sync.bfly.b32 %r4, %r5, 1, 31, -1;
+    mov.b32 %f1, %r4;
+    setp.gt.f32 %p1, %f1, %f0;
+    setp.eq.f32 %p2, %f1, %f0;
+    shfl.sync.bfly.b32 %r5, %r2, 1, 31, -1;
+    setp.lt.u32 %p3, %r5, %r2;
+    and.pred %p4, %p2, %p3;
+    or.pred  %p1, %p1, %p4;
+    @%p1 mov.f32 %f0, %f1;
+    @%p1 mov.u32 %r2, %r5;
+
+    setp.ne.u32 %p1, %r1, 0;
+    @%p1 bra Ldone;
+    st.global.u32 [%rd1 + 8], %r2;       // state + 8 = argmax index
+Ldone:
+    exit;
+}

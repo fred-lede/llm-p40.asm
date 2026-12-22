@@ -41,10 +41,14 @@ try:
 except ImportError:          # NumPy missing: the reference tests skip
     np = None
 
-KERNELS = ["k_embed_dequant", "k_rmsnorm", "k_matvec_q8_0", "k_matvec_q8_0_4w"]
+KERNELS = ["k_embed_dequant", "k_rmsnorm", "k_matvec_q8_0", "k_matvec_q8_0_4w",
+           "k_argmax_p1", "k_argmax_p2", "k_matvec_swiglu_q8_0",
+           "k_fused_qk_rope_gqa"]
 # Byte counts sass_sm61.inc declares per kernel (SM61_K_*_SIZE).
 SIZES = {"k_embed_dequant": 448, "k_rmsnorm": 3712, "k_matvec_q8_0": 1664,
-         "k_matvec_q8_0_4w": 1856, "k_smoke": 128}
+         "k_matvec_q8_0_4w": 1856, "k_argmax_p1": 1600, "k_argmax_p2": 640,
+         "k_matvec_swiglu_q8_0": 2688, "k_fused_qk_rope_gqa": 6528,
+         "k_smoke": 128}
 
 GATE_MSG = "hardware gate deferred (GR ctxgen blocker, see task-2-report.md)"
 GPU_OK = os.environ.get("SM61_GPU_GATE_OK") == "1"
@@ -134,6 +138,74 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual(a.shape, (rows,))
         self.assertEqual(a.tobytes(), b.tobytes())
 
+    def test_matvec_swiglu_rel_1e5(self):
+        rng = np.random.default_rng(19)
+        rows, k = 2, 512
+        dg, qg, sg = ref.q8_rows(rng, rows, k)
+        du, qu, su = ref.q8_rows(rng, rows, k)
+        x = rng.standard_normal(k).astype(np.float32)
+        a = ref.matvec_swiglu(qg, sg, qu, su, x)
+        b = ref37.matvec_swiglu(qg, sg, qu, su, x)
+        self.assertEqual(a.shape, (rows,))
+        self.assertLessEqual(np.max(np.abs(a - b) / np.maximum(np.abs(b), 1e-30)), 1e-5)
+        # silu sanity: silu(0) = 0, and silu(10) tracks 10 * sigmoid(10)
+        self.assertEqual(float(ref.silu(np.float32(0.0))), 0.0)
+        self.assertAlmostEqual(float(ref.silu(np.float32(10.0))),
+                               float(10.0 / (1.0 + np.exp(-10.0))), delta=1e-4)
+
+    def test_argmax_bitwise(self):
+        rng = np.random.default_rng(23)
+        cases = [rng.standard_normal(4096).astype(np.float32),
+                 np.zeros(4096, np.float32),                       # all tied -> 0
+                 np.concatenate([[-np.inf], np.ones(4095, np.float32)]),
+                 np.array([1.0, np.nan, 3.0, np.nan, 3.0], np.float32)]  # NaN skip, tie -> smallest
+        for logits in cases:
+            self.assertEqual(ref.argmax(logits), ref37.argmax(logits))
+            va, ia = ref.argmax_blocks(logits)
+            vb, ib = ref37.argmax_blocks(logits)
+            self.assertEqual(va.tobytes(), vb.tobytes())
+            self.assertEqual(ia.tobytes(), ib.tobytes())
+            self.assertEqual(va.shape, (64,))
+
+    def test_norm_rope_rel_1e5(self):
+        rng = np.random.default_rng(29)
+        x = rng.standard_normal(128).astype(np.float32)
+        w = (1.0 + 0.1 * rng.standard_normal(128)).astype(np.float32)
+        cos, sin = np.cos(np.arange(64, dtype=np.float32)), np.sin(np.arange(64, dtype=np.float32))
+        for has_norm in (False, True):
+            a = ref.norm_rope(x, w, cos, sin, has_norm, 1e-6, np.float32(1 / 128))
+            b = ref37.norm_rope(x, w, cos, sin, has_norm, 1e-6, np.float32(1 / 128))
+            self.assertEqual(a.shape, (128,))
+            self.assertLessEqual(np.max(np.abs(a - b) / np.maximum(np.abs(b), 1e-30)), 1e-5)
+
+    def test_fused_rel_1e5(self):
+        rng = np.random.default_rng(31)
+        n_heads, n_kv, max_seq, pos, group = 4, 2, 8, 5, 2
+        q = rng.standard_normal((n_heads, 128)).astype(np.float32)
+        k = rng.standard_normal((n_kv, 128)).astype(np.float32)
+        v = rng.standard_normal((n_kv, 128)).astype(np.float32)
+        qn = (1.0 + 0.1 * rng.standard_normal(128)).astype(np.float32)
+        kn = (1.0 + 0.1 * rng.standard_normal(128)).astype(np.float32)
+        kc = rng.standard_normal((n_kv, max_seq, 128)).astype(np.float32) * 0.1
+        vc = rng.standard_normal((n_kv, max_seq, 128)).astype(np.float32) * 0.1
+        ang = np.arange(max_seq * 64, dtype=np.float32) * 0.01
+        cos, sin = np.cos(ang).reshape(max_seq, 64), np.sin(ang).reshape(max_seq, 64)
+        # gqa_recip is the kernel's 16.16 fixed-point reciprocal, as an int
+        # (same contract as the SM37 replica: (h * recip & 0xffffffff) >> 16)
+        recip = -(-65536 // group)
+        args = (q, k, v, qn, kn, kc, vc, cos, sin, pos,
+                recip, group, np.float32(0.125),
+                np.float32(1e-6), np.float32(1 / 128), True)
+        a_out, a_kc, a_vc = ref.fused_qk_rope_gqa(*args)
+        b_out, b_kc, b_vc = ref37.fused_qk_rope_gqa(*args)
+        self.assertEqual(a_out.shape, (n_heads, 128))
+        self.assertLessEqual(np.max(np.abs(a_out - b_out) / np.maximum(np.abs(b_out), 1e-30)), 1e-5)
+        self.assertEqual(a_kc.tobytes(), b_kc.tobytes())   # cache writes: integer-exact copy
+        self.assertEqual(a_vc.tobytes(), b_vc.tobytes())
+        # the primary head of each group wrote the rotated k at pos
+        self.assertFalse(np.array_equal(a_kc[0, pos], kc[0, pos]))
+
+
 class GpuKernelTests(unittest.TestCase):
     """Kernel SASS output vs reference_sm61.py on the GPU, per the brief's
     tolerance contract: bitwise for integer paths, <=1e-5 relative for
@@ -218,6 +290,80 @@ class GpuKernelTests(unittest.TestCase):
                              np.array([0], np.uint32).ctypes.data],
                             (rows, 1, 1), (128, 1, 1), 16, out)
         self._compare(out, want, bitwise=True)
+
+    @unittest.skipUnless(GPU_OK, GATE_MSG)
+    def test_gpu_matvec_swiglu_q8_0(self):
+        rng = np.random.default_rng(113)
+        rows, k = 4, 512
+        dg, qg, sg = ref.q8_rows(rng, rows, k)
+        du, qu, su = ref.q8_rows(rng, rows, k)
+        x = rng.standard_normal(k).astype(np.float32)
+        want = ref.matvec_swiglu(qg, sg, qu, su, x)
+        out = np.zeros(rows, np.float32)
+        self.run_gpu_kernel("k_matvec_swiglu_q8_0",
+                            [out.ctypes.data, dg.ctypes.data, x.ctypes.data,
+                             np.array([rows], np.uint32).ctypes.data,
+                             np.array([k], np.uint32).ctypes.data,
+                             np.array([len(dg)], np.uint32).ctypes.data,
+                             np.array([0], np.uint32).ctypes.data,
+                             du.ctypes.data],
+                            (1, 1, 1), (128, 1, 1), 0, out)
+        self._compare(out, want, bitwise=False)
+
+    @unittest.skipUnless(GPU_OK, GATE_MSG)
+    def test_gpu_argmax(self):
+        rng = np.random.default_rng(127)
+        logits = rng.standard_normal(4096).astype(np.float32)
+        want = ref.argmax(logits)
+        scratch = np.zeros((64, 2), np.float32)
+        state = np.zeros(2, np.float32)
+        self.run_gpu_kernel("k_argmax_p1",
+                            [logits.ctypes.data, scratch.ctypes.data,
+                             np.array([4096], np.uint32).ctypes.data],
+                            (64, 1, 1), (256, 1, 1), 64, scratch)
+        self.run_gpu_kernel("k_argmax_p2",
+                            [scratch.ctypes.data, state.ctypes.data],
+                            (1, 1, 1), (32, 1, 1), 0, state)
+        self.assertEqual(int(np.asarray(state, np.uint32)[1]), want)
+
+    @unittest.skipUnless(GPU_OK, GATE_MSG)
+    def test_gpu_fused_qk_rope_gqa(self):
+        rng = np.random.default_rng(131)
+        n_heads, n_kv, max_seq, pos, group = 4, 2, 8, 5, 2
+        q = rng.standard_normal((n_heads, 128)).astype(np.float32)
+        k = rng.standard_normal((n_kv, 128)).astype(np.float32)
+        v = rng.standard_normal((n_kv, 128)).astype(np.float32)
+        qn = (1.0 + 0.1 * rng.standard_normal(128)).astype(np.float32)
+        kn = (1.0 + 0.1 * rng.standard_normal(128)).astype(np.float32)
+        kc = rng.standard_normal((n_kv, max_seq, 128)).astype(np.float32) * 0.1
+        vc = rng.standard_normal((n_kv, max_seq, 128)).astype(np.float32) * 0.1
+        ang = np.arange(max_seq * 64, dtype=np.float32) * 0.01
+        cos, sin = np.ascontiguousarray(np.cos(ang).reshape(max_seq, 64)), \
+            np.ascontiguousarray(np.sin(ang).reshape(max_seq, 64))
+        want, _, _ = ref.fused_qk_rope_gqa(q, k, v, qn, kn, kc, vc, cos, sin, pos,
+                                           np.float32(1.0 / group), group,
+                                           np.float32(0.125), np.float32(1e-6),
+                                           np.float32(1 / 128), True)
+        out = np.zeros((n_heads, 128), np.float32)
+        kc2, vc2 = kc.copy(), vc.copy()
+        self.run_gpu_kernel("k_fused_qk_rope_gqa",
+                            [q.ctypes.data, k.ctypes.data, v.ctypes.data,
+                             qn.ctypes.data, kn.ctypes.data, kc2.ctypes.data,
+                             vc2.ctypes.data, cos.ctypes.data, sin.ctypes.data,
+                             out.ctypes.data, np.array([pos], np.uint64).ctypes.data,
+                             np.array([n_heads], np.uint32).ctypes.data,
+                             np.array([n_kv], np.uint32).ctypes.data,
+                             np.array([max_seq], np.uint32).ctypes.data,
+                             np.array([128], np.uint32).ctypes.data,
+                             np.array([group], np.uint32).ctypes.data,
+                             np.array([1.0 / group], np.float32).ctypes.data,
+                             np.array([0.125], np.float32).ctypes.data,
+                             np.array([1e-6], np.float32).ctypes.data,
+                             np.array([1 / 128], np.float32).ctypes.data,
+                             np.array([1], np.uint32).ctypes.data],
+                            (n_heads, 1, 1), (512, 1, 1), 9856, out)
+        self._compare(out, want, bitwise=False)
+
 
 if __name__ == "__main__":
     unittest.main()

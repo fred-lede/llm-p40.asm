@@ -175,6 +175,24 @@ def matvec_lanes(q, s, x):
     return acc
 
 
+LOG2E_NEG = as_f32(0xbfb8aa3b)     # -log2(e), as the SM86 kernel rounds it
+
+
+def silu(g):
+    """g * 1 / (1 + 2^clamp(-g * log2(e), -80, 80)), as the SM86 kernel and
+    k_matvec_swiglu_q8_0 compute it: one MUFU.EX2 and one MUFU.RCP."""
+    t = fmin(fmax(mul(g, LOG2E_NEG), F32(-80.0)), F32(80.0))
+    return mul(g, mufu("RCP", add(mufu("EX2", t), F32(1.0))))
+
+
+def matvec_swiglu(qg, sg, qu, su, x):
+    """k_matvec_swiglu_q8_0: silu(gate row . x) * (up row . x), each dot
+    product as k_matvec_q8_0 forms it."""
+    g = butterfly(matvec_lanes(qg, sg, x), (16, 8, 4, 2, 1), add)[:, 0]
+    u = butterfly(matvec_lanes(qu, su, x), (16, 8, 4, 2, 1), add)[:, 0]
+    return mul(silu(g), u)
+
+
 def matvec(q, s, x, y_old=None):
     """k_matvec_q8_0: each pass, lane l takes the 8 weights from
     256 * pass + 8 * l; two partial sums, a and b, alternate over the 8
@@ -201,4 +219,106 @@ def matvec_4w(q, s, x, y_old=None):
     return y if y_old is None else add(y, y_old)
 
 
+LOG2E = as_f32(0x3fb8aa3b)          # log2(e), as the SM86 kernels round it
+NEG_BIG = as_f32(0xf1800000)        # -1.267e30, the SM86 kernels' "-inf"
+
+
+def norm_rope(x, w, cos, sin, has_norm, eps, inv_head_dim):
+    """Phase 1 of k_fused_qk_rope_gqa for one head of 128: lane l holds
+    a = x[2l], x[2l+1] and b = x[64+2l], x[65+2l]. Optional RMSNorm, the
+    weight times r first, then NeoX RoPE. Returns the 128 values in order."""
+    l2 = 2 * np.arange(32)
+    a0, a1, b0, b1 = x[l2], x[l2 + 1], x[64 + l2], x[65 + l2]
+    if has_norm:
+        s1 = fma(b0, b0, mul(a0, a0))
+        s2 = fma(b1, b1, mul(a1, a1))
+        ss = butterfly(add(s1, s2), (16, 8, 4, 2, 1), add)[0]
+        r = rsqrt(fma(ss, inv_head_dim, eps))
+        a0, a1 = mul(a0, mul(w[l2], r)), mul(a1, mul(w[l2 + 1], r))
+        b0, b1 = mul(b0, mul(w[64 + l2], r)), mul(b1, mul(w[65 + l2], r))
+    c0, c1, s0, s1 = cos[l2], cos[l2 + 1], sin[l2], sin[l2 + 1]
+    out = np.empty(128, F32)
+    out[l2] = add(mul(a0, c0), -mul(b0, s0))
+    out[l2 + 1] = add(mul(a1, c1), -mul(b1, s1))
+    out[64 + l2] = fma(a0, s0, mul(b0, c0))
+    out[65 + l2] = fma(a1, s1, mul(b1, c1))
+    return out
+
+
+def dot128(q4, k4):
+    """q . k with lane l holding dims 4l..4l+3: two sums, then a butterfly."""
+    s = add(fma(q4[:, 2], k4[:, 2], mul(q4[:, 0], k4[:, 0])),
+            fma(q4[:, 3], k4[:, 3], mul(q4[:, 1], k4[:, 1])))
+    return butterfly(s, (16, 8, 4, 2, 1), add)[0]
+
+
+def softmax_weight(x, m):
+    """2^(max(x - m, -80) * log2(e)), with one MUFU.EX2."""
+    return mufu("EX2", mul(fmax(add(x, -m), F32(-80.0)), LOG2E))
+
+
+def fused_qk_rope_gqa(q, k, v, q_norm, k_norm, k_cache, v_cache, cos, sin, pos,
+                      gqa_recip, gqa_group, att_scale, eps, inv_head_dim, has_norm):
+    """k_fused_qk_rope_gqa. q [n_heads, 128], k and v [n_kv, 128], caches
+    [n_kv, max_seq, 128], cos and sin [max_seq, 64]. Returns att_out
+    [n_heads, 128] and the caches after the primary heads' writes."""
+    k_cache, v_cache = k_cache.copy(), v_cache.copy()
+    n_heads = q.shape[0]
+    kvh = (np.arange(n_heads) * gqa_recip & 0xffffffff) >> 16
+    k_rot = {}
+    out = np.empty((n_heads, 128), F32)
+    for h in range(n_heads):
+        g = kvh[h]
+        qr = mul(norm_rope(q[h], q_norm, cos[pos], sin[pos], has_norm, eps, inv_head_dim), att_scale)
+        kr = norm_rope(k[g], k_norm, cos[pos], sin[pos], has_norm, eps, inv_head_dim)
+        if g * gqa_group == h:
+            k_rot[g] = kr
+        q4 = qr.reshape(32, 4)
+        ms, ls, os = [], [], []
+        for w in range(16):
+            if w == 0:
+                m, l, o = dot128(q4, kr.reshape(32, 4)), F32(1.0), v[g].reshape(32, 4).copy()
+            else:
+                m, l, o = NEG_BIG, F32(0.0), np.zeros((32, 4), F32)
+            for t in range(w, pos, 16):
+                s = dot128(q4, k_cache[g, t].reshape(32, 4))
+                m2 = fmax(m, s)
+                a, b = softmax_weight(m, m2), softmax_weight(s, m2)
+                m, l = m2, fma(l, a, b)
+                o = fma(b, v_cache[g, t].reshape(32, 4), mul(o, a))
+            ms.append(m), ls.append(l), os.append(o)
+        big_m = butterfly(np.array(ms, F32)[np.arange(32) & 15], (8, 4, 2, 1), fmax)[0]
+        acc_l, acc_o = F32(0.0), np.zeros((32, 4), F32)
+        for w in range(16):
+            wt = softmax_weight(ms[w], big_m)
+            acc_l = fma(ls[w], wt, acc_l)
+            acc_o = fma(os[w], wt, acc_o)
+        out[h] = mul(acc_o, mufu("RCP", acc_l)).ravel()
+    for g, kr in k_rot.items():
+        k_cache[g, pos], v_cache[g, pos] = kr, v[g]
+    return out, k_cache, v_cache
+
+
+def argmax(logits):
+    """The index of the largest logit, the smallest such index on ties. NaN
+    logits are skipped; if none is larger than -inf the result is 0."""
+    v = np.where(np.isnan(logits), -np.inf, logits)
+    if not len(v) or v.max() == -np.inf:
+        return 0
+    return int(np.flatnonzero(v == v.max())[0])
+
+
+def argmax_blocks(logits, blocks=64, threads=256):
+    """k_argmax_p1's output: block b's winner (value, index), or (-inf, 0).
+    Thread t of block b reads logits[4n..4n+3] for n = threads * b + t, then
+    n + threads * blocks, ..."""
+    i = np.arange(len(logits))
+    owner = (i // 4) % (threads * blocks) // threads
+    vals, idxs = np.full(blocks, -np.inf, F32), np.zeros(blocks, np.uint32)
+    for b in range(blocks):
+        sel = i[owner == b]
+        if len(sel):
+            k = argmax(logits[sel])
+            if logits[sel][k] > -np.inf:
+                vals[b], idxs[b] = logits[sel][k], sel[k]
     return vals, idxs
