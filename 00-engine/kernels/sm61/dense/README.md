@@ -2,15 +2,7 @@
 
 Pure Linux x86-64 NASM + hand-assembled NVIDIA Pascal `SM61` SASS LLM inference engine for **Tesla P40 24GB and Tesla P4 (GP102 family)** — built with **only `nasm` and `ld`** (zero C/C++, zero `libc`, zero `libcuda.so`, zero `nvcc` at runtime; `ptxas`/`nvdisasm` are offline SASS-source tooling only).
 
-> **Hardware status: DEFERRED — NOT VERIFIED ON HARDWARE.** Both P40s on the
-> reference host carry other workloads, and driver bring-up is blocked below the
-> kernel level (GP102 PBDMA never fetches GP entries under any of 10 tested
-> channel configurations — the "GR ctxgen" blocker, documented in
-> `.superpowers/sdd/2026-12-22-pascal-sm61-p40/task-2-report.md`). End-to-end,
-> server, and dual-card runs (Task 4 Steps 7–8, Task 5 Step 1) are deferred to
-> the hardware gate. Everything verified in this README is **offline-only**
-> (build, static SASS audits, byte-exact provenance, CPU test suites); no
-> hardware PASS is claimed anywhere.
+> **Hardware status: BLOCKED — init/upload PASS, inference dispatch blocked by RM-internal GR ctxgen.** On the reference host's Tesla P40 (GP102, driver 580.196.07) the engine now passes device init, VRAM model load, 311-QMD graph bake, and prompt-token upload end-to-end (E6 MapToCpu fix: `length=0x200 KeplerAControlGPFifo`, mirror GPPut into RM-allocated USERD). The remaining blocker is a **context-class mismatch at the FIFO engine**: the channel's GR context is `0xC197` (PASCAL_B 3D) while compute methods dispatch as `0xC1C0`/`0x8060` → deterministic `Xid 13 Graphics Exception: Class 0xc1c0 Subchannel 0x1 Mismatch` before QMD dispatch. Rounds 7–9 proved this is **not client-fixable**: no COMPUTE engineType exists in the RM API (`NV2080_ENGINE_TYPE`/`RM_ENGINE_TYPE`: NULL/GRAPHICS/GR1-7/COPY only — Pascal compute runs on GR), `SET_OBJECT` subchannel rebind cannot change the channel context class, and the Volta-proven QMD dispatch delta (`0x0060`+`0x02b4`/`0x02bc`+`0x1698` on subch1) still faults identically. A fix requires the RM-internal GR ctxgen context image (nouveau `gf100_grctx` port — large, unverifiable against the proprietary RM). End-to-end generation, server, and dual-card runs (Task 4 Steps 7–8, Task 5 Step 1) remain deferred to this hardware gate. Everything verified in this README is **offline-only** (build, static SASS audits, byte-exact provenance, CPU test suites); no hardware generation PASS is claimed anywhere.
 
 ## Key Capabilities
 
