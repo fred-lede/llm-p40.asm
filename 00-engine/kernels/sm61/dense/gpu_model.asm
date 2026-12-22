@@ -1468,12 +1468,16 @@ gpu_model_init:
     lea     rax,[rel sass_kernels_start]
     sub     rdi,rax
     add     rdi,BATCH_PREFETCH_BYTES
+    mov     esi, (GPU_ALLOC_CPU | GPU_ALLOC_WC)   ; ReBAR fast path: CPU WC map of VRAM
+    call    gpu_alloc
+    test    rax, rax
+    jnz     .code_direct                          ; CPU-mapped -> direct memcpy
+    ; Fallback (non-ReBAR, 256MB BAR1): pure VRAM + DMA Copy Engine streaming
     xor     esi, esi
     call    gpu_alloc
     test    rax, rax
     jz      .err_alloc
     mov     [rbp + GMOD_VRAM_CODE], rax
-
     mov     rdi, rax
     lea     rsi, [rel sass_kernels_start]
     lea     rdx, [rel sass_kernels_end]
@@ -1481,6 +1485,22 @@ gpu_model_init:
     call    dma_upload_cpu_to_vram
     test    rax, rax
     js      .err_wait
+    jmp     .code_done
+.code_direct:
+    mov     [rbp + GMOD_VRAM_CODE], rax
+    ; Direct Write-Combining copy CPU -> GDDR6X over PCIe Gen4 ReBAR!
+    mov     rdi, rax
+    lea     rsi, [rel sass_kernels_start]
+    lea     rdx, [rel sass_kernels_end]
+    sub     rdx, rsi
+    mov     rcx, rdx
+    shr     rcx, 3
+    rep     movsq
+    mov     rcx, rdx
+    and     rcx, 7
+    rep     movsb
+    sfence
+.code_done:
 
     ; 7. Precompute exact FP64->FP32 RoPE cos/sin tables [max_seq, head_dim/2] & upload to VRAM!
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
@@ -1493,16 +1513,6 @@ gpu_model_init:
     mov     r13, [rbx + CTX_MAX_SEQ]
     imul    r13, r12
     shl     r13, 2                      ; table_bytes = max_seq * half_dim * 4 (e.g. 512 KiB)
-
-    mov     rdi, r13
-    shl     rdi, 1                      ; cos + sin together
-    xor     esi, esi                    ; VRAM
-    call    gpu_alloc
-    test    rax, rax
-    jz      .err_alloc
-    mov     [rbp + GMOD_VRAM_ROPE_COS], rax
-    lea     rcx, [rax + r13]
-    mov     [rbp + GMOD_VRAM_ROPE_SIN], rcx
 
     ; Fill staging buffer with cos[0..max_seq-1] then sin[0..max_seq-1] using shared/math.asm!
     mov     r14, [rbp + GMOD_STAGE_VA]  ; staging cos base
@@ -1534,15 +1544,52 @@ gpu_model_init:
 
 .rope_upload:
     sfence
-    mov     rdi, [rbp + GMOD_VRAM_ROPE_COS]
-    mov     rsi, r14
+    ; ReBAR fast path: try a CPU write-combined map of VRAM for cos+sin.
+    mov     rdi, r13
+    shl     rdi, 1                      ; cos + sin together
+    mov     esi, (GPU_ALLOC_CPU | GPU_ALLOC_WC)
+    call    gpu_alloc
+    test    rax, rax
+    jnz     .rope_direct                ; CPU-mapped -> direct memcpy
+    ; Fallback (non-ReBAR, 256MB BAR1): pure VRAM + DMA Copy Engine streaming
+    xor     esi, esi                    ; VRAM
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rbp + GMOD_VRAM_ROPE_COS], rax
+    lea     rcx, [rax + r13]
+    mov     [rbp + GMOD_VRAM_ROPE_SIN], rcx
+    mov     rdi, [rbp + GMOD_VRAM_ROPE_COS]   ; dst
+    mov     rsi, r14                    ; staging src
     mov     rdx, r13
-    shl     rdx, 1
+    shl     rdx, 1                      ; cos+sin bytes
     cmp     r13,STAGE_CHUNK_BYTES/2
     ja      .large_rope
     call    gpu_dma_copy
     test    rax, rax
     js      .err_wait
+    jmp     .rope_ready
+.rope_direct:
+    mov     [rbp + GMOD_VRAM_ROPE_COS], rax
+    lea     rcx, [rax + r13]
+    mov     [rbp + GMOD_VRAM_ROPE_SIN], rcx
+    ; Direct Write-Combining copy: staging cos+sin -> GDDR6X over PCIe Gen4 ReBAR!
+    mov     rdi, rax
+    mov     rsi, r14                    ; staging cos base
+    mov     rdx, r13
+    shl     rdx, 1                      ; cos+sin bytes
+    mov     rcx, rdx
+    shr     rcx, 3
+    rep     movsq
+    mov     rcx, rdx
+    and     rcx, 7
+    rep     movsb
+    sfence
+    cmp     r13,STAGE_CHUNK_BYTES/2
+    jbe     .rope_ready                 ; staging buffer == GPU staging (do NOT munmap)
+    mov     rdi, r14
+    lea     rsi, [r13*2]
+    call    sys_munmap
     jmp     .rope_ready
 .large_rope:
     call    dma_upload_cpu_to_vram
@@ -1563,10 +1610,15 @@ gpu_model_init:
     shl     rdi,1
     add     rdi,[rbx+CTX_VOCAB_SIZE]
     lea     rdi,[rdi*4+8192]
-    xor     esi, esi
+    mov     esi, (GPU_ALLOC_CPU | GPU_ALLOC_WC)   ; ReBAR: CPU-map so logits read back directly
+    call    gpu_alloc
+    test    rax, rax
+    jnz     .arena_ok
+    xor     esi, esi                    ; non-ReBAR fallback: pure VRAM
     call    gpu_alloc
     test    rax, rax
     jz      .err_alloc
+.arena_ok:
     mov     [rbp + GMOD_VRAM_ACTS], rax
 
     ; Lay out activation buffers (q/k/v contiguous, gate/up contiguous!)
@@ -3017,6 +3069,11 @@ gpu_model_init:
     and     rax, -4096
     mov     r13, rax                    ; total_bytes covering QMDS_VA..end(CHAIN_DEC)
     mov     rdi, r13
+    mov     esi, (GPU_ALLOC_LOW_VA | GPU_ALLOC_CPU | GPU_ALLOC_WC)   ; ReBAR fast path
+    call    gpu_alloc
+    test    rax, rax
+    jnz     .qmd_direct
+    ; Fallback (non-ReBAR, 256MB BAR1): pure low-VA VRAM + DMA Copy Engine
     mov     esi, GPU_ALLOC_LOW_VA
     call    gpu_alloc
     test    rax, rax
@@ -3038,6 +3095,31 @@ gpu_model_init:
     call    gpu_dma_copy
     test    rax, rax
     js      .err_wait
+    jmp     .qmd_done
+.qmd_direct:
+    mov     r14, rax                    ; vram_qmd_base (CPU-mapped low VA)
+    mov     r15, r14
+    sub     r15, r12                    ; delta = vram_qmd_base - sys_qmd_base
+    mov     rdi, [rbp + GMOD_CHAIN_PREF_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_PREF]
+    mov     rcx, r15
+    call    relocate_chain_to_vram
+    mov     rdi, [rbp + GMOD_CHAIN_DEC_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
+    mov     rcx, r15
+    call    relocate_chain_to_vram
+    ; Direct Write-Combining copy CPU -> GDDR6X (low VA) over PCIe Gen4 ReBAR!
+    mov     rdi, r14
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     rcx, rdx
+    shr     rcx, 3
+    rep     movsq
+    mov     rcx, rdx
+    and     rcx, 7
+    rep     movsb
+    sfence
+.qmd_done:
     mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
     add     rsi, r15
@@ -3578,25 +3660,17 @@ gpu_read_logits:
     mov     r13, [rax + CTX_VOCAB_SIZE]
     shl     r13, 2                      ; vocab * 4 bytes
 
-    mov     rdi, [rbx + GMOD_STAGE_VA]
-    mov     rsi, [rbx + GMOD_VA_LOGITS]
-    mov     rdx, r13
-    call    gpu_dma_copy
-    test    rax, rax
-    js      .fail
-
+    ; ReBAR: the arena is CPU-mapped, so read logits directly (no CE DMA / staging)
     mov     rdi, r12
-    mov     rsi, [rbx + GMOD_STAGE_VA]
+    mov     rsi, [rbx + GMOD_VA_LOGITS]
     mov     rcx, r13
     shr     rcx, 3
     rep     movsq
+    mov     rcx, r13
+    and     rcx, 7
+    rep     movsb
+    sfence
     xor     eax, eax
-    pop     r13
-    pop     r12
-    pop     rbx
-    ret
-.fail:
-    mov     rax, -1
     pop     r13
     pop     r12
     pop     rbx

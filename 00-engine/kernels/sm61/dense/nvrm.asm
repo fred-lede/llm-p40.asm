@@ -780,6 +780,9 @@ gpu_wait_u64:
 ; ============================================================================
 ; gpu_dma_copy(rdi = dst_va, rsi = src_va, rdx = size_bytes)
 ; Uses Volta Copy Engine (0xC3B5) on COPY channel + waits for semaphore
+; NOTE: non-ReBAR fallback path only. Under ReBAR (Tesla P40 32GB BAR1) the
+;       engine uses direct CPU<->VRAM memcpy (weights/code/rope/QMD fast paths)
+;       and does NOT call this. Kept for non-ReBAR (256MB BAR1) systems.
 ; ============================================================================
 gpu_dma_copy:
     cmp     dword [rel g_gpu_poisoned], 0
