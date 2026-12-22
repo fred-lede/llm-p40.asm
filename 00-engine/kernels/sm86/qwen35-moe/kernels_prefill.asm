@@ -1876,6 +1876,44 @@ KERNEL k_delta_gates_precompute
 
     ; Exact Kahan softplus + beta_sig (matching k_delta128_fast!)
     S_FADD_R            R16, R16, R19, CTRL_WAIT(1, 1)      ; x = alpha + dt_bias
+%ifdef GSQ_MMQ
+    ; The fused GDN prologue uses log1pf(expf(x)), not the symmetric
+    ; max(x,0)+log1p(exp(-abs(x))) form. Match its FP32 range reduction
+    ; and log1p polynomial on [-1/4,1/2). The coefficients are the CUDA
+    ; math function's rounding constants, independent of model and data.
+    S_FMUL_I R17,R17,F32_NEG_LOG2E,ALU
+    S_FMUL_I R20,R16,F32_LOG2E,ALU
+    S_MUFU MUFU_EX2,R17,R17,CTRL_WR(1,6)
+    S_MUFU MUFU_EX2,R20,R20,CTRL_WR(2,6)
+    S_MOV_I R23,0x41a00000,ALU
+    S_FSETP_R CMP_GT,P0,R16,R23,CTRL_YLD(13)
+    S_FADD_I R17,R17,F32_ONE,CTRL_WAIT(2,6)
+    S_MUFU MUFU_RCP,R17,R17,CTRL_WR(1,2)
+    S_FADD_I R21,R20,F32_ONE,(CTRL_WAIT(4,6) | 0x1c000)
+    S_IADD3_I R21,R21,-0x3f400000,RZ,ALU
+    S_LOP3_I R21,R21,0xff800000,LOP3_AND,CTRL_ALU(1)
+    S_MOV_I R22,F32_ONE,ALU
+    S_ISUB_R R22,R22,R21,ALU
+    S_ISUB_R R20,R20,R21,ALU
+    S_FADD_I R22,R22,0xbf800000,ALU
+    S_FADD_R R20,R20,R22,ALU
+    TOFLOAT R21,R21
+    S_FMUL_I R21,R21,0x34000000,CTRL_ALU(1)
+    S_MOV_I R22,0xbd39bf78,ALU
+    ; IMAD.MOV to FP32 takes six cycles, including coefficient loads.
+    %macro GSQ_HORNER 8
+        %rep 8
+            S_MOV_I R23,%1,ALU
+            S_FFMA_R R22,R22,R20,R23,CTRL_ALU(4)
+            %rotate 1
+        %endrep
+    %endmacro
+    GSQ_HORNER 0x3dd80012,0xbe0778e0,0x3e146475,0xbe2a68dd,0x3e4caf9e,0xbe800042,0x3eaaaae6,0xbf000000
+    %unmacro GSQ_HORNER 8
+    S_FMUL_R R22,R20,R22,CTRL_ALU(4)
+    S_FFMA_R R22,R20,R22,R20,CTRL_ALU(4)
+    S_FFMA_I R16,R21,F32_LN2,R22,ALU,PRED_NP0
+%else
     S_FMUL_I            R17, R17, F32_NEG_LOG2E, CTRL_ALU(4)
     S_FMAX_ABS_R        R20, RZ, R16, CTRL_ALU(2)           ; |x|
     S_MUFU              MUFU_EX2, R17, R17, CTRL_WR(1, 6)   ; exp(-beta) (bar 1, >=6c after FMAX_ABS!)
@@ -1892,10 +1930,19 @@ KERNEL k_delta_gates_precompute
     S_FMAX_R            R16, R16, RZ, CTRL_ALU(6)           ; max(x, 0) (>=6c before FADD!)
     S_FFMA_I            R20, R20, F32_LN2, R22, CTRL_WAIT(8, 6) ; ln(1+u)
     S_FADD_R            R16, R16, R20, CTRL_ALU(4)          ; softplus(x)
+%endif
     S_FMUL_R            R16, R16, R18, CTRL_ALU(4)          ; A * softplus(x)
+%ifdef GSQ_MMQ
+    S_MOV_C0 R24,0x190,ALU
+    S_ISETP_U32_I CMP_NE,P3,R24,0,CTRL_YLD(13)
+    S_BRA .gsq_store_g,PRED_P3
+%endif
     S_FMUL_I            R16, R16, F32_LOG2E, CTRL_ALU(6)
     S_MUFU              MUFU_EX2, R16, R16, CTRL_WR(2, 4)   ; g = exp(...) (bar 2)
 
+%ifdef GSQ_MMQ
+.gsq_store_g:
+%endif
     S_STG_E             R6, 0, R17, CTRL_WAIT(2, 1)         ; store beta_sig (wait bar 1)
     S_STG_E             R4, 0, R16, CTRL_WAIT(4, 6)         ; store g (wait bar 2)
     FINISH
@@ -2081,6 +2128,110 @@ KERNEL %1
     FINISH
 %endmacro
 DELTA_PREFILL k_delta128_prefill, 8
+
+%ifdef GSQ_MMQ
+; An eight-lane segment owns one column, striped over sixteen rows
+; per lane. Preserve the [column, row] cache layout used by decode.
+; The ordinary delta prefill ABI supplies precomputed decay and beta.
+%macro GSQ_DOT8 1
+    S_FMUL_R R27,R32,%1,CTRL_ALU(4)
+    %assign d8 1
+    %rep 15
+        S_FFMA_R R27,(R32+d8),(%1+d8),R27,CTRL_ALU(4)
+        %assign d8 d8+1
+    %endrep
+    %assign d8 4
+    %rep 3
+        S_SHFL_BFLY R28,R27,d8,WRITE0
+        S_FADD_R R27,R27,R28,READY
+        %assign d8 d8/2
+    %endrep
+%endmacro
+KERNEL k_gsq_delta8
+    SPECIAL R0,SR_TID_X
+    SPECIAL R1,SR_CTAID_X
+    PTR R4,0
+    PTR R6,1
+    PTR R8,2
+    PTR R10,3
+    PTR R12,4
+    PTR R14,5
+    PTR R16,6
+    S_MOV_C0 R18,0x198,CTRL_ALU(1)
+    S_MOV_C0 R19,0x19c,CTRL_ALU(1)
+    S_MOV_C0 R20,0x1a0,CTRL_ALU(1)
+    S_MOV_C0 R3,0x1a4,CTRL_ALU(4)
+    S_SHF_R_U32_I R2,R0,3,CTRL_ALU(1)
+    S_LOP3_I R0,R0,7,LOP3_AND,CTRL_ALU(4)
+    S_IMAD_I R1,R1,16,R2,ALU
+    S_SHF_R_U32_I R2,R1,7,CTRL_ALU(1)
+    S_IADD3_I R21,R18,-1,RZ,CTRL_ALU(4)
+    S_LOP3_R R21,R2,R21,LOP3_AND,ALU
+    S_IMAD_I R21,R21,128,R0,CTRL_ALU(1)
+    S_IMAD_I R22,R1,128,R0,CTRL_ALU(4)
+    ADDR R14,R14,R22,4
+    %assign d8 0
+    %rep 16
+        S_LDG_E (R32+d8),R14,32*d8,CTRL_WR(3,2)
+        %assign d8 d8+1
+    %endrep
+    ADDR R4,R4,R21,4
+    ADDR R6,R6,R21,4
+    ADDR R8,R8,R1,4
+    ADDR R10,R10,R2,4
+    ADDR R12,R12,R2,4
+    ADDR R16,R16,R1,4
+    S_ISETP_U32_I CMP_EQ,P5,R0,0,CTRL_YLD(13)
+.time:
+    S_LDG_E R24,R8,0,CTRL_WR(1,1)
+    S_LDG_E R25,R10,0,CTRL_WR(1,1)
+    S_LDG_E R26,R12,0,CTRL_WR(1,2)
+    %assign d8 0
+    %rep 16
+        S_LDG_E (R48+d8),R6,32*d8,CTRL_WR(1,2)
+        %assign d8 d8+1
+    %endrep
+    %assign d8 0
+    %rep 16
+        S_LDG_E (R64+d8),R4,32*d8,CTRL_WR(2,2)
+        %assign d8 d8+1
+    %endrep
+    S_IADD3_I R3,R3,-1,RZ,CTRL_ALU(4)
+    S_ISETP_U32_I CMP_NE,P4,R3,0,CTRL_YLD(13)
+    S_NOP CTRL_WAIT(10,1)
+    GSQ_DOT8 R48
+    S_FFMA_NEGA_R R27,R25,R27,R24,CTRL_ALU(4)
+    S_FMUL_R R27,R27,R26,CTRL_ALU(4)
+    ; Round k * delta first, then fuse decay * state + update.
+    %assign d8 0
+    %rep 16
+        S_FMUL_R (R48+d8),(R48+d8),R27,CTRL_ALU(1)
+        %assign d8 d8+1
+    %endrep
+    %assign d8 0
+    %rep 16
+        S_FFMA_R (R32+d8),R25,(R32+d8),(R48+d8),CTRL_ALU(1)
+        %assign d8 d8+1
+    %endrep
+    S_NOP CTRL_WAIT(4,1)
+    GSQ_DOT8 R64
+    S_FMUL_I R27,R27,F32_INV_SQRT128,CTRL_ALU(4)
+    S_STG_E R16,0,R27,CTRL_RD(0,2),PRED_P5
+    S_IMAD_WIDE_U32_I R4,R18,512,R4,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R6,R18,512,R6,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R8,R20,4,R8,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R10,R19,4,R10,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R12,R19,4,R12,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R16,R19,512,R16,CTRL_WAIT(1,4)
+    S_BRA .time,PRED_P4
+    %assign d8 0
+    %rep 16
+        S_STG_E R14,32*d8,(R32+d8),CTRL_RD(2,2)
+        %assign d8 d8+1
+    %endrep
+    S_NOP CTRL_WAIT(4,1)
+    FINISH
+%endif
 
 ; ============================================================================
 ; 9a. k_moe_bucket_p1_cnt

@@ -9,6 +9,7 @@
 ; ============================================================================
 
 %define AGENT_MAX_TOOL_STEPS    10
+%define AGENT_CTX_TAIL          2       ; a cut-off reply still adds its last token and </think>
 %define AGENT_TOK_CAP           16384   ; 16384 * 4 = 64 KiB token buffer
 %define AGENT_TC_BUF_CAP        32768   ; 32 KiB raw <tool_call> payload
 %define AGENT_RESP_CAP          16384   ; 16 KiB tool JSON response
@@ -1692,6 +1693,11 @@ ag_stream_feed:
 
 ; TUI output callback: streams model text directly into Left Chat + COM1
 ; agent_apply_temp: send [agent_temp_milli] / 1000 to the engine's sampler.
+%ifdef BM_GSQ_MTP
+%define AGENT_DEFAULT_TEMP 0            ; greedy decode enables the speculative graph
+%else
+%define AGENT_DEFAULT_TEMP 600
+%endif
 agent_apply_temp:
     cvtsi2ss xmm0,dword [agent_temp_milli]
     divss xmm0,[k_os_f1000]
@@ -1775,6 +1781,10 @@ agent_run_steps:
     mov r12,[rsp+0]
     test r12,r12
     jz .fin_all
+    mov rax,[q35_hud_metrics+HM_CTX_POS]
+    lea rax,[rax+r12+AGENT_CTX_TAIL]
+    cmp rax,[q35_hud_metrics+HM_CTX_MAX]
+    ja .no_room
 
     mov dword [q35_hud_metrics+HM_INFERRING],1
     xor edi,edi
@@ -1915,7 +1925,7 @@ agent_run_steps:
     cmp rax,[rsp+8]
     jae .step_len_lim
     mov rax,[q35_hud_metrics+HM_CTX_POS]
-    inc rax
+    add rax,AGENT_CTX_TAIL
     cmp rax,[q35_hud_metrics+HM_CTX_MAX]
     jae .step_len_lim
 
@@ -2026,6 +2036,18 @@ agent_run_steps:
     add [ag_tot_prompt_toks],rax
     jmp .step_lp
 
+.no_room:
+    ; A prompt or tool result that does not fit. The turn is incomplete in the KV
+    ; cache, so the next one starts afresh.
+    call llm_hal_reset
+    mov byte [agent_kv_started],0
+    cmp dword [rsp+40],0
+    jne .llp_no_ui
+    mov edi,CTAG_MUTED
+    call wm_chat_set_tag
+    lea rdi,[k_os_no_room]
+    jmp .llp_say
+
 .step_len_lim:
     mov edi,r13d
     call llm_hal_commit_last
@@ -2115,6 +2137,7 @@ agent_run_steps:
     mov edi,CTAG_MUTED
     call wm_chat_set_tag
     lea rdi,[k_os_len_lim]
+.llp_say:
     call wm_chat_puts
     mov edi,CTAG_TEXT
     call wm_chat_set_tag
@@ -2236,6 +2259,7 @@ agent_run_tui_turn:
     ; If fresh KV -> emit System Prompt with native Qwen4 Reasoning effort line (+ OS tools when tools_en == 1)!
     cmp byte [agent_kv_started],0
     jne .cont_kv
+    call llm_hal_reset                  ; an HTTP chat may have left its conversation
     mov byte [agent_kv_started],1
     mov byte [agent_need_im_end],0
     ; Build system prompt in agent_tool_resp scratch buffer (16 KiB)
@@ -2549,7 +2573,7 @@ os_main_run:
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
     mov byte [agent_http_tools],0
-    mov dword [agent_temp_milli],600    ; sampling temperature 0.6 (/temp)
+    mov dword [agent_temp_milli],AGENT_DEFAULT_TEMP
     call agent_apply_temp
     mov byte [agent_kv_started],0
     mov byte [agent_need_im_end],0
@@ -2641,7 +2665,7 @@ os_main_run:
     mov dword [q35_hud_metrics+HM_THINK_ON],1
     mov byte [agent_tools_on],1
     mov byte [agent_http_tools],0
-    mov dword [agent_temp_milli],600    ; sampling temperature 0.6 (/temp)
+    mov dword [agent_temp_milli],AGENT_DEFAULT_TEMP
     call agent_apply_temp
     call os_theme_init
     call app_fs_init

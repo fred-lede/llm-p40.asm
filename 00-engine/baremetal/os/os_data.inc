@@ -262,7 +262,7 @@ k_nc_drk:  db 'dark',0
 k_wm_chat_pre:   db ' CHAT :: ',0
 k_wm_def_model:  db 'llm.asm',0
 k_wm_sp:         db ' ',0
-k_wm_chip_pre:   db ' 64K | EFF:',0
+k_wm_chip_pre:   db 'K | EFF:',0
 k_wm_chip_mid:   db ' | TOOLS:',0
 k_wm_on:         db 'ON',0
 k_wm_off:        db 'OFF',0
@@ -497,7 +497,7 @@ k_io_port:         db '","port":8080,"apps":[',0
 ; TUI OS interactive strings & commands
 k_os_ban0:         db 'llm.asm OS :: ',0
 k_os_ban1:         db ' Online (', GPU_CARD, ')',10,0
-k_os_ban2:         db 'Self-Evolving Ring-0 OS | 64K FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
+k_os_ban2:         db 'Self-Evolving Ring-0 OS | FP16 KV | C Compiler | TAB:Focus F1-F3:Pane',10,0
 k_os_smoke:        db 'Explain in two short sentences what a GPU is.',0
 k_os_you:          db 'You> ',0
 k_os_gt_sp:        db '> ',0
@@ -526,6 +526,7 @@ k_os_coding_s:     db '[coding',0
 k_os_coding_e:     db ']',10,0
 k_os_reset_msg:    db '[OS reset to factory defaults]',10,0
 k_os_len_lim:      db 10,'[token limit reached]',0
+k_os_no_room:      db 10,'[too long for the context: conversation cleared]',0
 k_os_tls_on:       db '[Agent Tools: ON]',10,0
 k_os_c_temp:       db '/temp',0
 k_os_temp_0:       db 'Temperature ',0

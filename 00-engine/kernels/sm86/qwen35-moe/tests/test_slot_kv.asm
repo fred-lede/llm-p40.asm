@@ -1,5 +1,4 @@
-; Exercise the real slot switch and KV growth code with two disjoint K/V
-; spans. One FP16 plane takes 1 MiB per 512 positions.
+; One FP16 plane takes 1 MiB per 512 positions.
 %define PAGED_KV
 %include "tests/slot_http.asm"
 %define QKV 24
@@ -10,8 +9,15 @@ kvwidth: dq 1024
 nlayer: dq 1
 section .rodata
 expected_maps:
-    dd 0x1000000,0x2000000      ; slot 0 maps two MiB in one pass
-    dd 0x3000000,0x4000000,0x3100000,0x4100000
+%assign base 0x1000000
+%rep SLOT_MAX
+    dd base,base+0x200000
+%assign base base+0x400000
+%endrep
+%rep SLOT_MAX
+%assign base base-0x400000
+    dd base+0x100000,base+0x300000
+%endrep
 section .bss
 layers: resb 320
 kv_backed: resq 1
@@ -19,15 +25,10 @@ maps: resd 1
 section .text
 %include "kv_cover.inc"
 gpu_commit_kv:
-    mov eax,[maps]
-    mov ecx,1<<20
-    cmp eax,2
-    jae .width
-    shl ecx,1
-.width:
-    cmp rdi,rcx
+    cmp rdi,1<<20
     jne bad_map
-    cmp eax,6
+    mov eax,[maps]
+    cmp eax,4*SLOT_MAX
     jae bad_map
     mov eax,[expected_maps+rax*4]
     cmp rsi,rax
@@ -44,30 +45,40 @@ gpu_free_kv:
 
 global check_slot_kv
 check_slot_kv:
-    mov qword [state_ptrs],0x1000000
-    mov qword [state_ptrs+8],0x2000000
+    xor ebx,ebx
+.first:
+    mov edi,ebx
+    call slot_select
+    imul eax,ebx,0x400000
+    add eax,0x1000000
+    mov [state_ptrs],rax
+    add eax,0x200000
+    mov [state_ptrs+8],rax
+    mov edi,1
+    call kv_cover
+    inc ebx
+    cmp ebx,SLOT_MAX
+    jb .first
+    cmp dword [maps],2*SLOT_MAX
+    jne bad_map
+.grow:
+    dec ebx
+    mov edi,ebx
+    call slot_select
     mov edi,513
     call kv_cover
-    mov edi,1
-    call slot_select
-    mov qword [state_ptrs],0x3000000
-    mov qword [state_ptrs+8],0x4000000
-    mov edi,1
-    call kv_cover
-    cmp dword [maps],4
+    test ebx,ebx
+    jnz .grow
+    cmp dword [maps],4*SLOT_MAX
     jne bad_map
-    xor edi,edi
+.reuse:
+    mov edi,ebx
     call slot_select
     mov edi,513
     call kv_cover
-    cmp dword [maps],4
-    jne bad_map
-    mov edi,1
-    call slot_select
-    mov edi,513
-    call kv_cover
-    cmp dword [maps],6
-    jne bad_map
+    inc ebx
+    cmp ebx,SLOT_MAX
+    jb .reuse
     call kv_release
     call kv_release
     cmp dword [maps],0

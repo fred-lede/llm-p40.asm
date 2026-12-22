@@ -36,6 +36,15 @@ q4_suf_hcau:    db 'hc_attn_up.weight',0
 q4_suf_hcfn:    db 'hc_ffn_norm.weight',0
 q4_suf_hcfdi:   db 'hc_ffn_down_inject.weight',0
 q4_suf_hcfu:    db 'hc_ffn_up.weight',0
+q4_suf_idx_q:   db 'indexer.q_proj.weight',0
+q4_suf_idx_k:   db 'indexer.k_proj.weight',0
+q4_suf_idx_qn:  db 'indexer.q_norm.weight',0
+q4_suf_idx_kn:  db 'indexer.k_norm.weight',0
+q4_k_idx_topk:  db 'attention.indexer.top_k',0
+q4_k_idx_heads: db 'attention.indexer.head_count',0
+q4_k_idx_klen:  db 'attention.indexer.key_length',0
+q4_idx_union_err: db 'error: sparse group union shared memory exceeds 48 KiB limit',10,0
+q4_idx_sparse_err: db 'error: sparse QSA attention at n_kv >= 2052 requires --kv-fp16 (hdim=256, gqa=8)',10,0
 q4_mtp_enorm:   db 'blk.40.nextn.enorm.weight',0
 q4_mtp_hnorm:   db 'blk.40.nextn.hnorm.weight',0
 q4_mtp_eh:      db 'blk.40.nextn.eh_proj.weight',0
@@ -45,6 +54,9 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 
 %ifndef MTP_K
 %define MTP_K 1
+%endif
+%if MTP_K < 1 || MTP_K > 3
+%error "MTP supports 1..3 proposals (four verify/restore slots)"
 %endif
 ; SM120 runs the block-40 bridge in 512-token chunks on flash prefill (measured);
 ; SM86 keeps 64, not measured there.
@@ -64,11 +76,20 @@ q4_mtp_hcu:     db 'blk.40.nextn.hc_head_up.weight',0
 %else
 %define HC_PREFER_4W 0
 %endif
-%define MTP_VERIFY_QMDS 4096        ; launch_ex rejects more pending QMDs
+%ifdef GSQ_MMQ
+%define MTP_VERIFY_QMDS 8192        ; per-row MMVQ, bounded by qmd_host
+%define MTP_DRAFT_QMDS 128
+%else
+%define MTP_VERIFY_QMDS 4096
+%define MTP_DRAFT_QMDS 64
+%endif
 
 section .bss
 alignb 8
 mtp_disabled:   resb 1
+%ifdef GSQ_MMQ
+gsq_mtp:        resb 1             ; explicit opt-in, including in test adapters
+%endif
 mtp_ready:      resb 1
 mtp_verify_snap: resb 1
 mtp_has_R:      resb 1
@@ -111,6 +132,8 @@ mtp_graphs_ready: resb 1
 mtp_pad_last:   resb 1          ; the last block-40 pair is a placeholder
 mtp_draft_long: resb 1
 mtp_verify_long: resb 1
+mtp_draft_sparse: resb 1
+mtp_verify_sparse: resb 1
 alignb 8
 hc_count:       resq 1
 hc_lr:          resq 1
@@ -144,6 +167,22 @@ s_ple_val:      resq 1              ; [CHUNK, dim] f32
 s_ple_gated:    resq 1              ; [CHUNK, 4*dim] f32
 s_ple_norm:     resq 1              ; [CHUNK, 4*dim] f32
 s_ple_hist:     resq 1              ; [4*dim * 9] f32 (288 KiB)
+; QSA Sparse Lightning Indexer state & scratch (SM86)
+q4_has_indexer: resb 1
+q4_step_sparse: resb 1
+alignb 8
+q4_idx_topk:    resq 1
+q4_idx_max_pools: resq 1
+q4_idx_state_bytes: resq 1
+idx_raw_va:     resq 64             ; per-layer [max_seq, 128] f16
+idx_pool_va:    resq 64             ; per-layer [idx_max_pools, 128] f16
+s_idx_k:        resq 1              ; [CHUNK, 128] f32
+s_idx_q:        resq 1              ; [CHUNK, 512] f32
+s_idx_scores:   resq 1              ; [CHUNK, idx_max_pools] f32
+s_idx_topk:     resq 1              ; [CHUNK, 512] i32
+s_idx_grp_pools: resq 1             ; [CHUNK/8, 4096] i32
+s_idx_grp_rmask: resq 1             ; [CHUNK/8, 4096] u32
+s_idx_grp_n:    resq 1              ; [CHUNK/8] u32
 alignb 64
 ple_host_buf:   resd CHUNK * 2048   ; 4 MiB host staging for PLE gather
 
@@ -196,6 +235,22 @@ qwen4_read_u64_arr:
 ; Called from graph_init when is_qwen4 == 1 (after nlayer, dim, etc. are read).
 qwen4_init_meta:
     push rbx
+%ifdef QWEN4_GSQ
+    cmp byte [gsq_iq],0
+    je .standard
+%ifdef GSQ_MMQ
+    cmp byte [gsq_mtp],0
+    jne .standard
+%endif
+    ; Keep the compact, trunk-only IQ upload unless explicitly requested.
+    mov byte [mtp_disabled],1
+%ifndef GSQ_PACKED_K
+%ifndef GSQ_MMQ
+    mov byte [kq_gemm_off],1
+%endif
+%endif
+.standard:
+%endif
     ; Subtract in-file MTP blocks (nextn_predict_layers) from trunk nlayer
     lea rdi,[q4_k_nextn]
     call parameter
@@ -246,6 +301,21 @@ qwen4_init_meta:
     lea rsi,[ple_vocab]
     mov edx,16
     call qwen4_read_u64_arr
+    xor ecx,ecx
+.check_heads:
+    mov rax,[ple_vocab+rcx*8]
+    test rax,rax
+    jz bad_shape
+    add rax,[ple_offset+rcx*8]
+    jc bad_shape
+    cmp qword [ple_table_base],0
+    je .next_range
+    cmp rax,[ple_table_rows]
+    ja bad_shape
+.next_range:
+    inc ecx
+    cmp ecx,16
+    jb .check_heads
 
     ; Output HC mixer tensors
     lea rdi,[q4_out_hc_norm]
@@ -295,11 +365,95 @@ qwen4_init_meta:
     test rax,rax
     jz bad_shape
     mov [ple_conv_t],rax
+    cmp dword [rax+tensor.k],4
+    jne bad_shape
+    mov ecx,[hc_dim]
+    cmp [rax+tensor.n],ecx
+    jne bad_shape
+    cmp dword [rax+tensor.type],1
+    je .conv_ok
+    cmp dword [rax+tensor.type],30
+    jne bad_shape
+.conv_ok:
 
+    ; Optional QSA Sparse Lightning Indexer metadata (attention.indexer.top_k == 2048)
+    mov byte [q4_has_indexer],0
+    mov qword [q4_idx_topk],0
+    lea rdi,[q4_k_idx_topk]
+    call parameter_address
+    test rax,rax
+    jz .no_idx_meta
+    mov ecx,[rax]
+    cmp ecx,4                       ; GGUF_TYPE_UINT32
+    je .idx_u32
+    cmp ecx,5                       ; GGUF_TYPE_INT32
+    jne bad_shape
+.idx_u32:
+    mov eax,[rax+4]
+    mov [q4_idx_topk],rax
+%ifndef SASS_SM120
+    test rax,rax
+    jz .no_idx_meta
+    cmp rax,2048
+    jne bad_shape
+    lea rdi,[q4_k_idx_heads]
+    call parameter_address
+    test rax,rax
+    jz .idx_heads_ok
+    cmp dword [rax],4
+    je .idx_heads_v
+    cmp dword [rax],5
+    jne bad_shape
+.idx_heads_v:
+    cmp dword [rax+4],4
+    jne bad_shape
+.idx_heads_ok:
+    lea rdi,[q4_k_idx_klen]
+    call parameter_address
+    test rax,rax
+    jz .no_idx_meta
+    cmp dword [rax],4
+    je .idx_klen_v
+    cmp dword [rax],5
+    jne bad_shape
+.idx_klen_v:
+    cmp dword [rax+4],128
+    jne bad_shape
+%endif
+.no_idx_meta:
     ; Optional in-file MTP layer (blk.40.nextn.*)
     mov byte [mtp_ready],0
     cmp byte [mtp_disabled],0
     jne .no_mtp
+%ifndef SASS_SM120
+%ifdef GSQ_MMQ
+    cmp byte [gsq_mtp],0
+    je .legacy_indexer
+    cmp qword [mtp_n_layers],1
+    jne bad_shape
+    cmp qword [q4_idx_topk],2048
+    jne bad_shape
+    cmp qword [ple_table_base],0
+    je bad_shape
+    cmp qword [dim],2048
+    jne bad_shape
+    cmp qword [hc_lr],256
+    jne bad_shape
+    cmp qword [hdim],256
+    jne bad_shape
+    cmp qword [gqa_shift],3
+    jne bad_shape
+    cmp byte [kv_half],1
+    jne bad_shape
+    cmp dword [temperature],0
+    jne bad_shape
+    jmp .check_nextn
+.legacy_indexer:
+%endif
+    cmp qword [q4_idx_topk],0
+    jne .no_mtp
+.check_nextn:
+%endif
     cmp qword [mtp_n_layers],1
     jb .no_mtp
     cmp qword [nlayer],40
@@ -459,6 +613,88 @@ qwen4_init_layer:
     call gg_make_slice
     mov [r13+ALPHA],rax
 .not_gdn:
+    ; 4. Optional QSA Sparse Lightning Indexer tensors on full-attention layers
+    mov qword [r13+IDX_KQ],0
+    mov qword [r13+IDX_KK],0
+    mov qword [r13+IDX_QN],0
+    mov qword [r13+IDX_KN],0
+    cmp qword [q4_idx_topk],2048
+    jne .no_idx_layer
+    cmp qword [r13+QKV],0
+    jne .no_idx_layer
+    mov rdi,r14
+    lea rsi,[q4_suf_idx_k]
+    call append_str
+    lea rdi,[keybuf]
+    call gg_tensor
+    test rax,rax
+    jz bad_shape
+    mov edx,[dim]
+    cmp [rax+tensor.k],edx
+    jne bad_shape
+    cmp dword [rax+tensor.n],128
+    jne bad_shape
+    cmp dword [rax+tensor.experts],1
+    jne bad_shape
+    mov ecx,[rax+tensor.type]
+    cmp qword [gemv_types+rcx*8],0
+    je bad_shape
+    mov [r13+IDX_KK],rax
+
+    mov rdi,r14
+    lea rsi,[q4_suf_idx_q]
+    call append_str
+    lea rdi,[keybuf]
+    call gg_tensor
+    test rax,rax
+    jz bad_shape
+    mov edx,[dim]
+    cmp [rax+tensor.k],edx
+    jne bad_shape
+    cmp dword [rax+tensor.n],512
+    jne bad_shape
+    cmp dword [rax+tensor.experts],1
+    jne bad_shape
+    mov ecx,[rax+tensor.type]
+    cmp qword [gemv_types+rcx*8],0
+    je bad_shape
+    mov [r13+IDX_KQ],rax
+
+    mov rdi,r14
+    lea rsi,[q4_suf_idx_qn]
+    call append_str
+    lea rdi,[keybuf]
+    call gg_tensor
+    test rax,rax
+    jz bad_shape
+    cmp dword [rax+tensor.k],128
+    jne bad_shape
+    cmp dword [rax+tensor.n],1
+    jne bad_shape
+    cmp dword [rax+tensor.experts],1
+    jne bad_shape
+    cmp dword [rax+tensor.type],0
+    jne bad_shape
+    mov [r13+IDX_QN],rax
+
+    mov rdi,r14
+    lea rsi,[q4_suf_idx_kn]
+    call append_str
+    lea rdi,[keybuf]
+    call gg_tensor
+    test rax,rax
+    jz bad_shape
+    cmp dword [rax+tensor.k],128
+    jne bad_shape
+    cmp dword [rax+tensor.n],1
+    jne bad_shape
+    cmp dword [rax+tensor.experts],1
+    jne bad_shape
+    cmp dword [rax+tensor.type],0
+    jne bad_shape
+    mov [r13+IDX_KN],rax
+    mov byte [q4_has_indexer],1
+.no_idx_layer:
     pop rbx
     ret
 
@@ -513,6 +749,15 @@ qwen4_alloc:
     mov esi,2|16
     call alloc_checked
     mov [s_ple_emb],rax
+%ifdef QWEN4_GSQ
+    cmp qword [gsq_emb_host],0
+    je .no_host_embed
+    mov edi,CHUNK*2048*4
+    mov esi,2|16
+    call alloc_checked
+    mov [gsq_emb_wc],rax
+.no_host_embed:
+%endif
 
     ; MTP (blk.40) scratch + exact zero-replay rollback snapshots
     cmp byte [mtp_ready],0
@@ -578,23 +823,23 @@ qwen4_alloc:
     add [s_conv_snap],rax
     add [s_ssm_snap],rax
 
-    ; Single 4672 KiB BAR-mapped WC VRAM block for all 7 pre-baked MTP QMD graphs!
-    mov edi,(MTP_VERIFY_QMDS+576)*1024
+    ; Verify, two drafts, three rollback graphs and a one-copy commit.
+    mov edi,(MTP_VERIFY_QMDS+2*MTP_DRAFT_QMDS+448)*1024
     mov esi,2|8|16
     call alloc_checked
     mov [mtp_verify_pool],rax
 %ifdef SASS_SM120
     push rax
     mov rdi,rax
-    mov esi,(MTP_VERIFY_QMDS+576)*1024
+    mov esi,(MTP_VERIFY_QMDS+2*MTP_DRAFT_QMDS+448)*1024
     call qmd5_shadow_alloc
     pop rax
 %endif
     add rax,MTP_VERIFY_QMDS*1024     ; 1 KiB per QMD
     mov [mtp_draft_pool0],rax
-    add rax,64*1024
+    add rax,MTP_DRAFT_QMDS*1024
     mov [mtp_draft_pool1],rax
-    add rax,64*1024
+    add rax,MTP_DRAFT_QMDS*1024
     mov [mtp_rst_pools+0],rax
     add rax,128*1024
     mov [mtp_rst_pools+8],rax
@@ -604,8 +849,360 @@ qwen4_alloc:
     mov [mtp_rst_pools+24],rax
     mov byte [mtp_graphs_ready],0
 .no_mtp_alloc:
+%ifndef SASS_SM120
+    ; Allocate QSA Sparse Lightning Indexer caches & shared scratch when present
+    mov qword [q4_idx_state_bytes],0
+    cmp byte [q4_has_indexer],0
+    je .no_idx_alloc
+    mov rax,[max_seq]
+    shr rax,2
+    add rax,64
+    and rax,~63
+    mov [q4_idx_max_pools],rax      ; >= max_seq/4, multiple of 64
+
+    xor r12d,r12d
+    ; Shared scratch buffers
+    Q4_SLOT s_idx_k, 128
+    Q4_SLOT s_idx_q, 512
+    mov [s_idx_scores],r12
+    mov rax,[q4_idx_max_pools]
+    imul rax,CHUNK*4
+    add rax,255
+    and rax,~255
+    add r12,rax
+    Q4_SLOT s_idx_topk, 512
+    ; Grouped union buffers: [CHUNK/8, 4096] i32/u32 + [CHUNK/8] u32
+    mov [s_idx_grp_pools],r12
+    add r12,(CHUNK/8)*4096*4
+    mov [s_idx_grp_rmask],r12
+    add r12,(CHUNK/8)*4096*4
+    mov [s_idx_grp_n],r12
+    add r12,((CHUNK/8)*4 + 255) & ~255
+
+    ; Per-layer persistent FP16 caches: idx_k_raw[max_seq, 128] + idx_k_pool[max_pools, 128]
+    ; Include optional MTP layer (nlayer + mtp_ready) so blk.40 indexer never gets a null VA.
+    mov r8,[nlayer]
+    movzx eax,byte [mtp_ready]
+    add r8,rax
+    cmp r8,64
+    ja bad_shape
+    xor ecx,ecx
+.idx_off_lp:
+    cmp rcx,r8
+    jae .idx_off_done
+    imul rdx,rcx,320
+    cmp qword [layers+rdx+IDX_KK],0
+    je .idx_off_next
+    mov [idx_raw_va+rcx*8],r12
+    mov rax,[max_seq]
+    shl rax,8                       ; max_seq * 128 * 2 bytes
+    add rax,255
+    and rax,~255
+    add [q4_idx_state_bytes],rax
+    add r12,rax
+    mov [idx_pool_va+rcx*8],r12
+    mov rax,[q4_idx_max_pools]
+    shl rax,8                       ; idx_max_pools * 128 * 2 bytes
+    add rax,255
+    and rax,~255
+    add [q4_idx_state_bytes],rax
+    add r12,rax
+.idx_off_next:
+    inc rcx
+    jmp .idx_off_lp
+.idx_off_done:
+    mov rdi,r12
+    xor esi,esi
+    call alloc_checked
+    add [s_idx_k],rax
+    add [s_idx_q],rax
+    add [s_idx_scores],rax
+    add [s_idx_topk],rax
+    add [s_idx_grp_pools],rax
+    add [s_idx_grp_rmask],rax
+    add [s_idx_grp_n],rax
+    mov r8,[nlayer]
+    movzx edx,byte [mtp_ready]
+    add r8,rdx
+    xor ecx,ecx
+.idx_fix_lp:
+    cmp rcx,r8
+    jae .no_idx_alloc
+    imul rdx,rcx,320
+    cmp qword [layers+rdx+IDX_KK],0
+    je .idx_fix_next
+    add [idx_raw_va+rcx*8],rax
+    add [idx_pool_va+rcx*8],rax
+.idx_fix_next:
+    inc rcx
+    jmp .idx_fix_lp
+.no_idx_alloc:
+%endif
     pop r12
     ret
+
+%ifndef SASS_SM120
+; Emit QSA indexer K projection + FP16 raw store + 4-token pool/norm/RoPE.
+; Runs on every full-attention layer with IDX_KK != 0 (all n_kv).
+; Expects R12 = layer idx, R13 = layers[r12], [sx_norm] = post-HC attention input.
+qwen4_emit_idx_k:
+    mov rdi,[r13+IDX_KK]
+    mov rsi,[sx_norm]
+    mov rdx,[s_idx_k]
+    xor ecx,ecx
+    xor r8d,r8d
+    xor r9d,r9d
+    call emit_fast_gemv
+
+%ifdef GSQ_MMQ
+    cmp byte [mtp_verify_snap],0
+    jne .idx_k_rows
+%endif
+    cmp qword [batch],1
+    jne .idx_k_batch
+.idx_k_rows:
+    ; B == 1: fused raw store + conditional pool/norm/RoPE when (pos & 3) == 3
+    ARG64_AT 0x00,[s_idx_k]
+    mov rax,[idx_raw_va+r12*8]
+    mov [args+0x08],rax
+    mov rax,[idx_pool_va+r12*8]
+    mov [args+0x10],rax
+    WEIGHT_VA 0x18,[r13+IDX_KN]
+    ARG64_AT 0x20,[state_va]
+    ARG32_AT 0x28,[epsilon]
+    ARG32_AT 0x2c,[rope_freq+4]
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    OP_EX k_idx_store_and_pool_b1,1,32,48,512
+%ifdef GSQ_MMQ
+    ; The first completed pool is position-dependent, even before sparse
+    ; attention. Use one ordered B=1 store per row and dynamic positions in
+    ; the unused state_va[0x40..0x4f] (token_ids_va starts at +0x100).
+    cmp byte [mtp_verify_snap],0
+    je .idx_k_ret
+    mov rax,[state_va]
+    add rax,0x40
+    mov [args+0x20],rax
+%rep MTP_K
+    add qword [args],128*4
+    OP_EX k_idx_store_and_pool_b1,1,32,48,512
+    add qword [args+0x20],4
+%endrep
+.idx_k_ret:
+%endif
+    ret
+
+.idx_k_batch:
+    ; B > 1: store raw FP16 for all B tokens, then pool newly completed 4-token blocks
+    ARG64_AT 0x00,[s_idx_k]
+    mov rax,[idx_raw_va+r12*8]
+    mov [args+0x08],rax
+    ARG64_AT 0x10,[state_va]
+    mov eax,[batch]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    OP_EX k_idx_store_raw_f16,1,64,32,1024
+
+    mov eax,[position]
+    mov ecx,eax
+    add ecx,[batch]
+    shr eax,2                       ; p_first = start_pos >> 2
+    shr ecx,2                       ; p_end   = (start_pos + B) >> 2
+    sub ecx,eax                     ; n_new   = p_end - p_first
+    jle .idx_k_done
+    mov [args+0x18],eax             ; p_first (save before WEIGHT_VA clobbers rax)
+    mov rdx,[idx_raw_va+r12*8]
+    mov [args+0x00],rdx
+    mov rdx,[idx_pool_va+r12*8]
+    mov [args+0x08],rdx
+    WEIGHT_VA 0x10,[r13+IDX_KN]
+    ARG32_AT 0x1c,[epsilon]
+    ARG32_AT 0x20,[rope_freq+4]
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov esi,ecx
+    OP_EX k_idx_pool_norm_rope,rsi,32,48,512
+.idx_k_done:
+    ret
+
+; Emit QSA sparse selection: q_proj -> norm+RoPE -> lightning_indexer -> topk_512 -> (group_union).
+; Called ONLY when position + batch >= 2052 (n_pool_real >= 513 > 512).
+; Expects R12 = layer idx, R13 = layers[r12], [sx_norm] = post-HC attention input.
+qwen4_emit_idx_sel:
+    mov rdi,[r13+IDX_KQ]
+    mov rsi,[sx_norm]
+    mov rdx,[s_idx_q]
+    xor ecx,ecx
+    xor r8d,r8d
+    xor r9d,r9d
+    call emit_fast_gemv
+
+    ; In-place fused rms_norm_mul_rope<64> on s_idx_q [B, 4, 128]
+    ARG64_AT 0x00,[s_idx_q]
+    WEIGHT_VA 0x08,[r13+IDX_QN]
+    ARG64_AT 0x10,[state_va]
+    ARG32_AT 0x18,[epsilon]
+    ARG32_AT 0x1c,[rope_freq+4]
+    mov eax,[batch]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    OP_EX k_idx_q_norm_rope,4,64,48,512
+
+    ; Lightning indexer scores: vec (B < 8) or tile (B >= 8)
+    cmp qword [batch],8
+    jae .idx_sel_tile
+    ARG64_AT 0x00,[s_idx_q]
+    mov rax,[idx_pool_va+r12*8]
+    mov [args+0x08],rax
+    ARG64_AT 0x10,[s_idx_scores]
+    ARG64_AT 0x18,[state_va]
+    ARG32_AT 0x20,[q4_idx_max_pools]
+    mov rax,[target_pool]
+    cmp rax,[qmd_pool]
+    je .idx_vec_dyn
+    mov esi,128                     ; static pool: 128 CTAs (1024 pools/wave, grid-stride)
+    jmp .idx_vec_go
+.idx_vec_dyn:
+    mov eax,[position]
+    add eax,[batch]
+    shr eax,2                       ; n_pool_real
+    add eax,7
+    shr eax,3                       ; ceil(n_pool_real / 8)
+    mov esi,eax
+.idx_vec_go:
+    mov eax,esi
+    shl eax,3                       ; grid_stride_pools = grid_x * 8
+    mov [args+0x24],eax
+    mov eax,[batch]
+    mov [grid_y],eax
+    mov dword [grid_z],1
+    OP_EX k_idx_score_vec,rsi,256,48,1024
+    jmp .idx_sel_topk
+
+.idx_sel_tile:
+    mov ecx,[position]
+    add ecx,[batch]
+    shr ecx,2                       ; n_pool_real
+    ARG64_AT 0x00,[s_idx_q]
+    mov rax,[idx_pool_va+r12*8]
+    mov [args+0x08],rax
+    ARG64_AT 0x10,[s_idx_scores]
+    ARG32_AT 0x18,[position]
+    ARG32_AT 0x1c,[batch]
+    mov [args+0x20],ecx             ; n_pool_real
+    ARG32_AT 0x24,[q4_idx_max_pools]
+    lea esi,[ecx+63]
+    shr esi,6                       ; ceil(n_pool_real / 64)
+    mov eax,[batch]
+    add eax,7
+    shr eax,3
+    mov [grid_y],eax                ; ceil(B / 8)
+    mov dword [grid_z],1
+    mov dword [k_block_x],256
+    mov dword [k_regs],64
+    mov dword [k_shmem],25600
+    mov dword [k_smem_cfg],17
+    mov dword [k_prefetch],4096
+    mov edi,k_idx_score_tile
+    call launch_ex
+
+.idx_sel_topk:
+    ; Exact top-512 matching llama.cpp-glimmer15 ggml_cuda_op_top_k (top-k.cu:340-377):
+    ; bitonic_few_rows iff (batch >= 2 && batch <= nsm && ncols <= 1024),
+    ; where ncols = kpool_pad(n_pool_real) = (n_pool_real + 64) & ~63.
+    ; Otherwise (batch == 1, batch > nsm, or ncols > 1024): stable radix / CUB
+    ; descending sort (lowest column index wins on ties).
+    ARG64_AT 0x00,[s_idx_scores]
+    ARG64_AT 0x08,[s_idx_topk]
+    ARG64_AT 0x10,[state_va]
+    ARG32_AT 0x18,[q4_idx_max_pools]
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov dword [k_block_x],256
+    mov dword [k_regs],48
+    mov dword [k_prefetch],4096
+
+%ifdef GSQ_MMQ
+    cmp byte [mtp_verify_snap],0
+    jne .idx_topk_radix
+%endif
+    cmp qword [batch],2
+    jb .idx_topk_radix
+    mov eax,[gpu_sm_count]
+    test eax,eax
+    jnz .idx_nsm_ok
+    mov eax,82                      ; RTX 3090 SM86 default
+.idx_nsm_ok:
+    cmp [batch],rax
+    ja .idx_topk_radix
+    mov ecx,[position]
+    add ecx,[batch]
+    shr ecx,2                       ; n_pool_real
+    add ecx,64
+    and ecx,~63                     ; ncols = kpool_pad(n_pool_real)
+    cmp ecx,1024
+    ja .idx_topk_radix
+    mov [args+0x1c],ecx             ; c0[0x17c] = ncols
+    mov dword [k_shmem],8448
+    mov dword [k_smem_cfg],9
+    mov esi,[batch]
+    mov edi,k_idx_topk_512_bitonic
+    call launch_ex
+    jmp .idx_topk_done
+
+.idx_topk_radix:
+    mov eax,[batch]
+%ifdef GSQ_MMQ
+    ; Preserve the decode CUB signed-zero rule for each independent row.
+    cmp byte [mtp_verify_snap],0
+    je .radix_mode
+    mov eax,1
+.radix_mode:
+%endif
+    mov [args+0x1c],eax             ; c0[0x17c] = batch (dynamic CUB vs radix -0.0 parity)
+    mov dword [k_shmem],16896
+    mov dword [k_smem_cfg],17
+    mov esi,[batch]
+    mov edi,k_idx_topk_512
+    call launch_ex
+
+.idx_topk_done:
+    ; For B >= 9 (n_group = 8): build per-group ascending pool union + 8-bit visibility mask
+    cmp qword [batch],9
+    jb .idx_sel_done
+    mov ecx,[position]
+    add ecx,[batch]
+    shr ecx,2                       ; n_pool_real
+    ARG64_AT 0x00,[s_idx_topk]
+    ARG64_AT 0x08,[s_idx_grp_pools]
+    ARG64_AT 0x10,[s_idx_grp_rmask]
+    ARG64_AT 0x18,[s_idx_grp_n]
+    ARG32_AT 0x20,[batch]
+    mov [args+0x24],ecx
+    ; dynamic shmem = PAD(64 + 2*n_pool_real, 256), max 49152 (smem_cfg=17 64 KiB carveout;
+    ; covers n_pool_real <= 24544 -> max_seq = 65536 requires only 33024 bytes).
+    lea eax,[ecx*2+64+255]
+    and eax,~255
+    cmp eax,49152
+    ja .idx_union_oom
+    mov [k_shmem],eax
+    mov dword [k_smem_cfg],17
+    mov dword [k_block_x],256
+    mov dword [k_regs],48
+    mov dword [k_prefetch],4096
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov esi,[batch]
+    add esi,7
+    shr esi,3                       ; ceil(B / 8)
+    mov edi,k_idx_group_union
+    call launch_ex
+.idx_sel_done:
+    ret
+.idx_union_oom:
+    lea rdi,[q4_idx_union_err]
+    jmp fatal
+%endif
 
 ; Reset PLE history, prev tokens & MTP state (called from clear_state when is_qwen4 == 1)
 qwen4_clear_state:
@@ -715,7 +1312,7 @@ iq4nl_dequant_128:
     pop rbx
     ret
 
-; Compute PLE N-gram hashes & gather IQ4_NL rows for a batch of tokens.
+; Compute PLE N-gram hashes & gather IQ4_NL or BF16 rows for a batch of tokens.
 ; RSI = host u32 token_ids[], EDX = batch (1..CHUNK).
 ; Updates ple_prev[0..1] and burst-streams [batch, 2048] f32 to [s_ple_emb]!
 qwen4_ple_stage:
@@ -733,6 +1330,31 @@ qwen4_ple_stage:
     lea r15,[ple_host_buf]
 .tok:
     movsxd r8,dword [r12+r14*4]     ; ctx[0] = tok_i (signed 64-bit)
+%ifdef QWEN4_GSQ
+    ; Gather the input embedding alongside the 16 PLE lookups. Expansion
+    ; is the same zero-fill of the low half as k_embed_bf16. The final
+    ; stream_to_gpu fence publishes both BAR windows before graph launch.
+    cmp qword [gsq_emb_host],0
+    je .no_embed
+    cmp r8,[vocab]
+    jae bad_vocab
+    mov rsi,r8
+    shl rsi,12
+    add rsi,[gsq_emb_host]
+    mov rdi,r14
+    shl rdi,13
+    add rdi,[gsq_emb_wc]
+    xor ecx,ecx
+.expand_embed:
+    vpmovzxwd ymm0,[rsi+rcx*2]
+    vpslld ymm0,ymm0,16
+    vmovntdq [rdi+rcx*4],ymm0
+    add ecx,8
+    cmp ecx,2048
+    jb .expand_embed
+    vzeroupper
+.no_embed:
+%endif
     mov rbp,[ple_eos_id]
     ; ctx[1]: newest predecessor = ple_prev[1]
     movsxd r9,dword [ple_prev+4]
@@ -784,15 +1406,31 @@ qwen4_ple_stage:
     xor edx,edx
     div qword [ple_vocab+rbx*8]     ; rdx = mixed % vocab[h]
     add rdx,[ple_offset+rbx*8]      ; rdx = row_idx
-    imul rdx,[ple_row_bytes]        ; * 72 bytes
+    cmp rdx,[ple_table_rows]
+    jae bad_shape
+    imul rdx,[ple_row_bytes]
     mov rsi,[ple_table_base]
     add rsi,rdx
     mov rdi,r15
+    cmp qword [ple_row_bytes],256
+    je .bf16
     push r8
     push r9
     call iq4nl_dequant_128
     pop r9
     pop r8
+    jmp .next_head
+.bf16:
+    xor ecx,ecx
+.expand:
+    vpmovzxwd ymm0,[rsi+rcx*2]
+    vpslld ymm0,ymm0,16
+    vmovdqu [rdi+rcx*4],ymm0
+    add ecx,8
+    cmp ecx,128
+    jb .expand
+    vzeroupper
+.next_head:
     add r15,512                     ; 128 floats = 512 bytes
     inc ebx
     cmp ebx,16
@@ -823,6 +1461,7 @@ qwen4_ple_stage:
 ; RDI = x_va, RSI = w_tensor*, RDX = y_va
 ; ============================================================================
 emit_hc_norm4:
+    mov qword [imma_input],0
     mov [args+0x00],rdi
     mov rax,[rsi+tensor.offset]
     add rax,[weights]
@@ -839,6 +1478,14 @@ emit_hc_norm4:
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
+%ifdef GSQ_MMQ
+    extern k_gsq_norm512
+    cmp qword [dim],2048
+    jne .normal
+    OP_EX k_gsq_norm512,4,512,32,1024
+    ret
+.normal:
+%endif
     OP_EX k_hc_norm4,4,256,48,1024
     ret
 
@@ -864,6 +1511,9 @@ emit_hc_read:
     call emit_hc_norm4
 
     ; 2. s_hc_lo = sR_norm @ down_t.T  ([batch, 8192] -> [batch, 256])
+%ifdef GSQ_MMQ
+    mov [gsq_hc_view],r14
+%endif
     mov qword [imma_input],0
     mov qword [decode_q_input],0
     mov rdi,r12
@@ -885,6 +1535,10 @@ emit_hc_read:
     mov r9d,HC_PREFER_4W
     call emit_fast_gemv
 .no_inj:
+%ifdef GSQ_MMQ
+    mov qword [gsq_hc_view],0
+    mov qword [gsq_hc_ready],0
+%endif
 
     ; 4. s_hc_lo = silu(s_hc_lo * 0.25)
     ARG64_AT 0x00,[s_hc_lo]
@@ -921,7 +1575,13 @@ emit_hc_read:
     mov rsi,[dim]
     add rsi,255
     shr rsi,8
-    OP_EX k_hc_gate_mean,rsi,256,32,1024
+    extern k_hc_gate_mean_unfused
+    mov edi,k_hc_gate_mean
+    test r14,r14
+    jnz .hcr_mix
+    mov edi,k_hc_gate_mean_unfused
+.hcr_mix:
+    OP_EX edi,rsi,256,32,1024
 
     ; Reset quantized activation cache (mixed_out is fresh FP32!)
     mov qword [imma_input],0
@@ -1048,6 +1708,9 @@ emit_ple_block:
     ARG64_AT 0x18,[s_ple_gated]
     ARG32_AT 0x20,[dim]
     ARG32_AT 0x24,[q4_inv_sqrt_dim]
+%ifdef GSQ_MMQ
+    ARG32_AT 0x28,[batch]
+%endif
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
@@ -1072,6 +1735,42 @@ emit_ple_block:
     WEIGHT_VA 0x20,[ple_conv_t]
     ARG32_AT 0x28,[hc_dim]
     ARG32_AT 0x2c,[batch]
+    mov rdx,[ple_conv_t]
+    ARG32_AT 0x30,[rdx+tensor.type]
+%ifdef GSQ_MMQ
+    ; im2col TN (1,B,4), stride=4*B, 8192 channels. cuBLAS 12.8 has
+    ; two reduction trees, selected by width/stride alignment. See
+    ; tests for the independent synthetic full-width calibration.
+    mov ecx,[batch]
+    xor eax,eax
+    cmp ecx,9
+    jb .conv_mode
+    cmp ecx,10
+    jbe .conv_even_odd
+    cmp ecx,39
+    jb .conv_mode
+    cmp ecx,48
+    jb .conv_odd
+    cmp ecx,56
+    jbe .conv_even_odd
+    cmp ecx,92
+    jb .conv_even
+    cmp ecx,110
+    jbe .conv_even_odd
+    cmp ecx,118
+    ja .conv_mode
+.conv_even:
+    test ecx,1
+    jnz .conv_mode
+    jmp .conv_even_odd
+.conv_odd:
+    test ecx,1
+    jz .conv_mode
+.conv_even_odd:
+    inc eax
+.conv_mode:
+    mov [args+0x34],eax
+%endif
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov rsi,[hc_dim]
@@ -1107,6 +1806,11 @@ emit_ple_block:
     WEIGHT_VA 0x20,[ple_conv_t]
     ARG32_AT 0x28,[hc_dim]
     mov dword [args+0x2c],1
+    mov rdx,[ple_conv_t]
+    ARG32_AT 0x30,[rdx+tensor.type]
+%ifdef GSQ_MMQ
+    mov dword [args+0x34],0
+%endif
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov rsi,[hc_dim]
@@ -1233,6 +1937,25 @@ qwen4_emit_gdn_snap:
     mov rax,[sb]
     add rax,rcx
     mov [args+0x20],rax
+%ifdef GSQ_MMQ
+    cmp byte [gsq_mtp],0
+    je .legacy_delta
+    ARG64_AT 0x28,[r14+8]
+    mov rax,[sout]
+    add rax,r15
+    mov [args+0x30],rax
+    ARG32_AT 0x38,[hkey]
+    ARG32_AT 0x3c,[hvalue]
+    ARG32_AT 0x40,[valuewidth]
+    mov dword [args+0x44],1
+    mov dword [grid_y],1
+    mov dword [grid_z],1
+    mov rsi,[valuewidth]
+    shr rsi,4
+    OP_EX k_gsq_delta8,rsi,128,88,1024
+    jmp .save_state
+.legacy_delta:
+%endif
     WEIGHT_VA 0x28,[r13+ACOEF]
     WEIGHT_VA 0x30,[r13+DT]
     ARG64_AT 0x38,[r14+8]           ; ssm_state
@@ -1249,6 +1972,7 @@ qwen4_emit_gdn_snap:
     shr rsi,2
     OP_EX k_delta128_fast,rsi,128,48,1024
 
+.save_state:
     ; 3. Snapshot conv_state & ssm_state for b < batch - 1
     lea rax,[r12+1]
     cmp rax,[batch]
@@ -1697,6 +2421,14 @@ build_mtp_draft_graphs:
     push qword [batch]
     cmp qword [mtp_pos],DECODE_LONG_POSITION
     setae byte [mtp_draft_long]
+%ifndef SASS_SM120
+    mov byte [mtp_draft_sparse],0
+    cmp byte [q4_has_indexer],0
+    je .bmd_sp_set
+    cmp qword [mtp_pos],2051
+    setae byte [mtp_draft_sparse]
+.bmd_sp_set:
+%endif
 
     ; Helper inline: bake draft0 (R_in = s_mtp_R_last) then draft1 (R_in = sR)
     xor ebx,ebx
@@ -1780,6 +2512,8 @@ build_mtp_draft_graphs:
     add rdi,0x20
     call emit_argmax_at
     pop rdi                         ; pool VA
+    cmp qword [pending],MTP_DRAFT_QMDS
+    ja bad_shape
     call bake_static_pool
     test ebx,ebx
     jnz .bmd_st1
@@ -1806,6 +2540,16 @@ build_mtp_verify_graph:
     push qword [batch]
     cmp qword [position],DECODE_LONG_POSITION
     setae byte [mtp_verify_long]
+%ifndef SASS_SM120
+    mov byte [mtp_verify_sparse],0
+    cmp byte [q4_has_indexer],0
+    je .bmv_sp_set
+    mov rax,[position]
+    add rax,MTP_K+1
+    cmp rax,2052
+    setae byte [mtp_verify_sparse]
+.bmv_sp_set:
+%endif
     mov rax,[mtp_verify_pool]
     mov [target_pool],rax
     mov qword [pending],0
@@ -1847,6 +2591,8 @@ build_mtp_verify_graph:
     cmp ebx,MTP_K+1
     jb .bmg_am
     mov rdi,[mtp_verify_pool]
+    cmp qword [pending],MTP_VERIFY_QMDS
+    ja bad_shape
     call bake_static_pool
     mov [mtp_verify_cnt],rax
     mov rax,[qmd_pool]
@@ -1914,7 +2660,20 @@ mtp_run_static_draft:
     cmp r12,DECODE_LONG_POSITION
     setae al
     cmp al,[mtp_draft_long]
+    jne .msd_rebake
+%ifndef SASS_SM120
+    xor eax,eax
+    cmp byte [q4_has_indexer],0
+    je .msd_chk_sp
+    cmp r12,2051
+    setae al
+.msd_chk_sp:
+    cmp al,[mtp_draft_sparse]
     je .msd_ready
+%else
+    jmp .msd_ready
+%endif
+.msd_rebake:
     push rdi
     push qword [mtp_pos]
     mov [mtp_pos],r12
@@ -2041,7 +2800,22 @@ mtp_decode_step_and_head:
     cmp qword [position],DECODE_LONG_POSITION
     setae al
     cmp al,[mtp_verify_long]
+    jne .mtp_ver_rebake
+%ifndef SASS_SM120
+    xor eax,eax
+    cmp byte [q4_has_indexer],0
+    je .mtp_ver_chk_sp
+    mov rdx,[position]
+    add rdx,MTP_K+1
+    cmp rdx,2052
+    setae al
+.mtp_ver_chk_sp:
+    cmp al,[mtp_verify_sparse]
     je .mtp_ver_ready
+%else
+    jmp .mtp_ver_ready
+%endif
+.mtp_ver_rebake:
     call build_mtp_verify_graph
 .mtp_ver_ready:
     mov rdi,[token_ids_va]
@@ -2053,6 +2827,14 @@ mtp_decode_step_and_head:
     mov eax,[position]
     mov [rdx+4],eax
     mov dword [rdx+8],MTP_K+1
+%ifdef GSQ_MMQ
+%assign row 1
+%rep MTP_K
+    inc eax
+    mov [rdx+0x40+row*4],eax
+%assign row row+1
+%endrep
+%endif
     call compute_rope_angles
     mov rdi,[mtp_verify_pool]
     mov rsi,[mtp_verify_cnt]
@@ -2093,6 +2875,21 @@ mtp_decode_step_and_head:
     mov rdi,[mtp_rst_pools+rbx*8]
     mov rsi,[mtp_rst_cnts+rbx*8]
     call run_static_pool
+%ifdef GSQ_MMQ
+    ; On a full accept the final proposed input was never fed to block 40.
+    ; Complete its KV row with the verified predecessor before advancing.
+    cmp ebx,MTP_K
+    jne .draft_caught_up
+    imul rdi,[hc_dim],4*(MTP_K-1)
+    add rdi,[s_mtp_R_snap]
+    lea rsi,[mtp_vtoks+4*MTP_K]
+    mov edx,1
+    mov rcx,[mtp_pos]
+    add rcx,MTP_K
+    xor r8d,r8d
+    call mtp_run_block40
+.draft_caught_up:
+%endif
 
     ; 7. Advance mtp_pos by 1 + n_acc and populate verified lookahead queue!
     lea rax,[rbx+1]

@@ -29,7 +29,7 @@ def exercise(exe, replay):
     reply(0x1104, 0)
     begin(0, b'abc', 2, 1)
     begin(1, b'abc', 3, 3)  # same bytes, different owner
-    for slot, prompt, limit in [(0, b'busy', 2), (2, b'invalid', 1)]:
+    for slot, prompt, limit in [(0, b'busy', 2), (16, b'invalid', 1)]:
         tx.extend(struct.pack('<IIII', 1, slot, len(prompt), limit) + prompt)
         reply(0x1104, 3, struct.pack('<I', 0))
     cancel(1, 1)
@@ -53,7 +53,18 @@ def exercise(exe, replay):
     begin(0, long_prompt, 1, 1, hit=True)
     cancel(0, 0)
 
-    result = subprocess.run([exe, '--slot-http'], input=tx, capture_output=True,
+    begin(15, b'Q', 2, 0x8000)
+    begin(8, b'r' * 4096, 1, 0x8000, overflow=True)
+    begin(8, b'R', 1, 0x8100)
+    tx.extend(struct.pack('<III', 2, 0, 0))
+    reply(0x1102, 8, b'R')
+    reply(0x1102, 15, b'Q')
+    reply(0x1104, 0x8000)
+    step(15, b'Q')
+    begin(15, b'Q', 1, 0x8000, hit=True)
+    step(15, b'Q')
+
+    result = subprocess.run([exe, '--slot-http', '--slots', '16'], input=tx, capture_output=True,
                             timeout=10, check=True)
     assert result.stdout == rx, 'token, live mask or prompt count changed'
     assert result.stderr == encoded, (result.stderr, encoded)

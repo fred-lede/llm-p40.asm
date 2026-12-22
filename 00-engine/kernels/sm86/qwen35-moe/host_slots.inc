@@ -1,93 +1,120 @@
-; Two private histories share read-only weights and a serialized scratch arena.
 %include "../../../runtime/scheduler/scheduler_abi.inc"
-section .bss
-%ifndef SASS_SM120
-pair_root: resq 1
-pair_tail: resq 1
-pair_hold: resb 1
-alignb 8
-%endif
-slot_arena: resq 1
-slot_rows: resb 2*work_size
-slot_cursor: resq 1
-slot_end: resq 1
-slot_idptr: resq 1
-slot_prompt: resd 2
-%define SLOT_IDS 65536
-slot_ids: resd 2*SLOT_IDS
-%ifdef SERVE_REPLAY
-slot_bytes: resb 2*TEXT_CAP
-slot_bytes_len: resd 2
-%endif
+%include "slot_limit.inc"
+
 section .rodata
 slots_opt: db '--slot-stream',0
+slot_count_opt: db '--slots',0
+slot_trace_opt: db '--slot-trace',0
 %ifdef Q4_HTTP
 %include "host_slot_http.inc"
 %endif
 section .bss
 slots_on: resb 1
+slot_trace: resb 1
 alignb 8
+%ifdef Q4_BUDGET
+slot_owed: resd 1                 ; deferred slot + 1, zero if none
+%endif
+slot_count: resd 1
+slot_current: resd 1
+slot_live: resd 1
 slot_req: resd 3
 slot_out: resd 2
-slot_live: resd 2
-slot_token: resd 2
-slot_left: resq 2
-slot_current: resd 1
-slot_peer: resb 2048
-section .text
-; Swap on a completed step. Sequence numbers and cache invalidation are
-; device-wide. The QMD linkage and pointer arguments belong to each slot.
-%macro SWAP_SLOT 2
-    mov esi,%1
-    mov ecx,%2
-%%again:
-%if %2 = 3
-    mov al,[rsi]
-    mov dl,[rdi]
-    mov [rdi],al
-    mov [rsi],dl
-    inc rsi
-    inc rdi
-%else
-    mov rax,[rsi]
-    mov rdx,[rdi]
-    mov [rdi],rax
-    mov [rsi],rdx
-    add rsi,8
-    add rdi,8
-    sub ecx,7
+slot_arena: resq 1
+slot_rows: resb SLOT_MAX*work_size
+slot_cursor: resq 1
+slot_end: resq 1
+slot_idptr: resq 1
+slot_left: resq SLOT_MAX
+slot_token: resd SLOT_MAX
+slot_prompt: resd SLOT_MAX
+%define SLOT_IDS 65536
+slot_ids: resd SLOT_MAX*SLOT_IDS
+%ifdef SERVE_REPLAY
+slot_bytes: resb SLOT_MAX*TEXT_CAP
+slot_bytes_len: resd SLOT_MAX
 %endif
-    dec ecx
-    jnz %%again
+section .text
+slot_set_count:
+    cmp eax,2
+    jb usage_error
+    cmp rax,SLOT_MAX
+    ja usage_error
+    lea ecx,[rax-1]
+    test ecx,eax
+    jnz usage_error
+    mov [slot_count],eax
+    ret
+
+slot_check_options:
+    cmp byte [slots_on],0
+    jne .default
+    cmp byte [slot_trace],0
+    jne usage_error
+    cmp dword [slot_count],0
+    jne usage_error
+.default:
+    cmp dword [slot_count],0
+    jne .done
+    mov dword [slot_count],2
+.done:
+    ret
+
+; The graph uses globals for its active context. Spill the old slot and
+; load the new one from the same field list. Sequence and fences are global.
+%assign slot_offset 0
+%macro SLOT_FIELD 2
+%if %2 = 8
+    mov rax,[%1]
+    mov rdx,[slot_contexts+r9+slot_offset]
+    mov [slot_contexts+r8+slot_offset],rax
+    mov [%1],rdx
+%else
+    mov esi,%1
+    lea rdi,[slot_contexts+r8+slot_offset]
+    mov ecx,%2
+    rep movsb
+    lea rsi,[slot_contexts+r9+slot_offset]
+    mov edi,%1
+    mov ecx,%2
+    rep movsb
+%endif
+%assign slot_offset slot_offset+%2
 %endmacro
 
 slot_select:
     cmp edi,[slot_current]
     je .done
+    imul r8d,[slot_current],slot_stride
+    imul r9d,edi,slot_stride
     mov [slot_current],edi
-    mov edi,slot_peer
 %ifndef SASS_SM120
-    SWAP_SLOT state_va,8
-    SWAP_SLOT rope_va,8
-    SWAP_SLOT s_ple_emb,8
+    SLOT_FIELD state_va,8
+    SLOT_FIELD rope_va,8
+    SLOT_FIELD s_ple_emb,8
 %endif
-    SWAP_SLOT state_ptrs,1024
+    SLOT_FIELD state_ptrs,1024
 %ifdef PAGED_KV
-    ; Each slot owns a separate reservation, even after a request ends.
-    SWAP_SLOT kv_backed,8
+    SLOT_FIELD kv_backed,8
 %endif
-    SWAP_SLOT position,8
-    SWAP_SLOT s_ple_hist,8
-    SWAP_SLOT ple_prev,8
-    SWAP_SLOT dec_pool,8
-    SWAP_SLOT dec_long,3
-    SWAP_SLOT dec_fwd_cnt,16
+    SLOT_FIELD position,8
+    SLOT_FIELD s_ple_hist,8
+    SLOT_FIELD ple_prev,8
+    SLOT_FIELD dec_pool,8
+    SLOT_FIELD dec_fwd_cnt,16
 %ifdef SASS_SM120
-    SWAP_SLOT dec_last_fwd_v3,256
-    SWAP_SLOT dec_last_tot_v3,256
+    SLOT_FIELD dec_last_fwd_v3,256
+    SLOT_FIELD dec_last_tot_v3,256
 %endif
+    SLOT_FIELD dec_long,3
 .done:
     ret
+
+slot_stride equ (slot_offset+63) & ~63
+section .bss
+alignb 64
+slot_contexts: resb SLOT_MAX*slot_stride
+section .text
 
 slot_loop:
     cmp byte [is_qwen4],1
@@ -98,11 +125,18 @@ slot_loop:
     jne usage_error
     cmp qword [gen_count],0
     je usage_error
-    mov edi,1
+.allocate:
+    mov edi,[slot_current]
+    inc edi
+    cmp edi,[slot_count]
+    jae .scheduler
     call slot_select
 %ifndef SASS_SM120
-    mov rax,[ctrl]
-    add rax,0x5000
+    ; ctrl+0x3100 holds the shared prefill IDs. Profiling starts at +0x10000.
+    mov eax,[slot_current]
+    shl eax,8
+    add rax,[ctrl]
+    add rax,0x4000
     mov [state_va],rax
     mov edi,CHUNK*1024
     mov esi,2|16
@@ -128,13 +162,15 @@ slot_loop:
     mov esi,2<<20
     call qmd5_shadow_alloc
 %endif
-    call clear_state
     call build_decode_graph
+    jmp .allocate
+.scheduler:
+    ; Set up the scheduler only after every slot owns its required GPU resources.
     mov edx,[max_seq]
     lea edi,[rdx+15]
     shr edi,4
-    add edi,edi
-    mov esi,2
+    mov esi,[slot_count]
+    imul edi,esi
     mov ecx,1                   ; history only; KV stays on device
     xor r8d,r8d
     call sb_create
@@ -155,7 +191,7 @@ slot_read:
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
-    cmp edi,2
+    cmp edi,[slot_count]
     jae slot_reject
     cmp dword [slot_req],2
     je slot_step
@@ -207,10 +243,10 @@ slot_begin:
 .length:
 %endif
     mov edi,[slot_req+4]
-    cmp edi,2
+    cmp edi,[slot_count]
     jae slot_discard
-    cmp dword [slot_live+rdi*4],0
-    jne slot_discard
+    bt [slot_live],edi
+    jc slot_discard
     mov esi,[slot_req+8]
     test esi,esi
     jz slot_reject
@@ -260,7 +296,7 @@ slot_begin:
     ja slot_reject
     mov edi,[slot_current]
     mov [slot_left+rdi*8],rax
-    mov dword [slot_live+rdi*4],1
+    bts [slot_live],edi
 %ifdef SERVE_REPLAY
     test r8d,r8d
     jnz .admit
@@ -292,25 +328,76 @@ slot_begin:
     jnz usage_error
     jmp slot_done
 
+section .bss
+slot_prefills: resd 1
+slot_budget: resd 1
+slot_decodes: resd 1
+slot_largest: resd 1
+%ifndef SASS_SM120
+pair_hold: resb 1
+alignb 8
+slot_queued: resd 1
+slot_roots: resq SLOT_MAX
+slot_tails: resq SLOT_MAX
+%endif
+section .text
 slot_step:
+    mov dword [slot_prefills],0
+    mov dword [slot_decodes],0
+    mov dword [slot_largest],0
     mov rdi,[slot_arena]
     mov esi,slot_rows
-    mov edx,2
-    ; Keep each slot's solo chunk boundaries. A one-token remainder
-    ; would send the peer through the decode graph during prefill.
+    mov edx,[slot_count]
     mov r8d,[prefill_limit]
-    lea ecx,[r8+r8]
+    ; Plan every decode. Enforce a separate, shared prefill budget below
+    ; so even decoders behind a long prompt run on every STEP.
+    mov eax,r8d
+    cmp edx,2
+    jne .budget
+    add eax,r8d
+.budget:
+    mov [slot_budget],eax
+    mov ecx,-1
     call sb_plan
-    cmp rax,2
+    cmp rax,SLOT_MAX
     ja usage_error
-%ifndef SASS_SM120
+%ifdef Q4_BUDGET
+    ; Zero budget lets all decodes run and parks the cursor on the
+    ; first prefill. That slot gets the full budget on the next STEP.
+    cmp dword [slot_owed],0
+    mov dword [slot_owed],0
+    jne .normal
     cmp eax,2
-    jne .single
-    cmp dword [slot_rows+work.kind],SB_DECODE
-    jne .single
-    cmp dword [slot_rows+work_size+work.kind],SB_DECODE
-    je slot_pair
-.single:
+    jb .normal
+    mov ecx,eax
+    mov esi,slot_rows
+    xor edi,edi
+    xor edx,edx
+.scan:
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .decoder
+    test edi,edi
+    cmovz edi,esi
+    jmp .next_row
+.decoder:
+    mov edx,1
+.next_row:
+    add esi,work_size
+    dec ecx
+    jnz .scan
+    test edx,edx
+    jz .normal
+    test edi,edi
+    jz .normal
+    mov edx,[rdi+work.slot]
+    mov ecx,[rdi+work.pos]
+    add ecx,[rdi+work.count]
+    cmp ecx,[slot_prompt+rdx*4]
+    jae .normal
+    inc edx
+    mov [slot_owed],edx
+    mov dword [slot_budget],0
+.normal:
 %endif
     imul rax,work_size
     add rax,slot_rows
@@ -319,21 +406,76 @@ slot_step:
 .row:
     mov rax,[slot_cursor]
     cmp rax,[slot_end]
-    jae slot_done
+    jae slot_step_done
     mov edi,[rax+work.slot]
+    cmp dword [rax+work.kind],SB_PREFILL
+    jne .select
+    ; Keep whole chunks for parity with solo prefill. Resume at the first
+    ; deferred slot next time, even when short prompts keep arriving.
+    mov ecx,[slot_budget]
+    test ecx,ecx
+    js .next
+    sub ecx,[rax+work.count]
+    mov [slot_budget],ecx
+    jnc .select
+    mov rdx,[slot_arena]
+    mov [rdx+arena.cursor],edi
+    jmp .next
+.select:
     call slot_select
     mov edi,[slot_current]
     mov rax,[slot_cursor]
     cmp dword [rax+work.kind],SB_PREFILL
     je .prefill
-    lea rax,[slot_token+rdi*4]
-    mov [slot_idptr],rax
-    mov edi,[rax]
+%ifndef SASS_SM120
+    mov byte [pair_hold],0
+    lea rcx,[rax+work_size]
+    cmp rcx,[slot_end]
+    jae .decode
+    cmp dword [rcx+work.kind],SB_DECODE
+    jne .decode
+%ifdef Q4_BATCH_HEAD
+    cmp qword [batch_cut],0
+    je .hold
+    cmp qword [batch_head_pool],0
+    jne .hold
+    call bake_batch_head
+.hold:
+%endif
+    mov byte [pair_hold],1
+.decode:
+%endif
+    mov edi,[slot_current]
+    mov edi,[slot_token+rdi*4]
     call decode_step_and_head
+%ifndef SASS_SM120
+    cmp byte [pair_hold],0
+    jne .next
+    push qword [slot_cursor]
+.record:
+%endif
+    mov edi,[slot_current]
+    lea rdx,[slot_token+rdi*4]
+    mov [slot_idptr],rdx
     push rax
     call slot_complete
+    inc dword [slot_decodes]
     pop rax
     call slot_emit
+%ifndef SASS_SM120
+    cmp dword [slot_queued],0
+    je .recorded
+    dec dword [slot_queued]
+    sub qword [slot_cursor],work_size
+    mov rax,[slot_cursor]
+    mov edi,[rax+work.slot]
+    call slot_select
+    mov rax,[state_va]
+    mov eax,[rax+12]
+    jmp .record
+.recorded:
+    pop qword [slot_cursor]
+%endif
 .next:
     add qword [slot_cursor],work_size
     jmp .row
@@ -346,6 +488,7 @@ slot_step:
     mov edx,[rax+work.count]
     call forward
     call slot_complete
+    inc dword [slot_prefills]
     mov edi,[slot_current]
     mov rax,[position]
     cmp eax,[slot_prompt+rdi*4]
@@ -392,7 +535,14 @@ slot_emit:
     ret
 .retire:
 slot_release:
-    mov dword [slot_live+rdi*4],0
+%ifdef Q4_BUDGET
+    lea eax,[rdi+1]
+    cmp [slot_owed],eax
+    jne .release
+    mov dword [slot_owed],0
+.release:
+%endif
+    btr [slot_live],edi
     mov esi,edi
     mov rdi,[slot_arena]
     call sb_release
@@ -402,9 +552,7 @@ slot_release:
 
 slot_done:
     mov dword [slot_out],-1
-    mov eax,[slot_live+4]
-    add eax,eax
-    or eax,[slot_live]
+    mov eax,[slot_live]
 %ifdef Q4_HTTP
     cmp byte [slots_on],2
     je slot_http_done
@@ -421,41 +569,83 @@ slot_done:
 %ifdef Q4_BATCH_HEAD
 %include "host_batch_head.inc"
 %endif
-; Serialize shared scratch in issue order and fence the last argmax.
-slot_pair:
+; RDI = tail of the current private graph. Only the final argmax signals.
+slot_queue_decode:
+    mov ecx,[slot_queued]
+    mov rax,[dec_pool]
+    mov [slot_roots+rcx*8],rax
+    mov [slot_tails+rcx*8],rdi
+    cmp byte [pair_hold],0
+    je .submit
+    inc dword [slot_queued]
+    ret
+.submit:
+    mov rdi,[slot_roots]
 %ifdef Q4_BATCH_HEAD
-    cmp qword [batch_cut],0
-    je .ready
     cmp qword [batch_head_pool],0
-    jne .ready
-    call bake_batch_head
-.ready:
+    je .link
+    call submit_batch_head
+    jmp .completed
 %endif
-    mov qword [slot_cursor],slot_rows
-    mov byte [pair_hold],1
-    call .decode
-    mov byte [pair_hold],0
-    mov qword [slot_cursor],slot_rows+work_size
-    call .decode
-    call .record
-    mov qword [slot_cursor],slot_rows
-    mov edi,[slot_rows+work.slot]
-    call slot_select
-    call .record
+.link:
+    mov rdx,[slot_tails+rcx*8-8]
+    mov rax,[slot_roots+rcx*8]
+    shr rax,8
+    mov dword [rdx+100],0
+    mov [rdx+QMD_DEP0_PTR_OFF],eax
+    or dword [rdx+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
+    dec ecx
+    jnz .link
+    sfence
+    mov byte [dec_inv_all],1
+    call submit_decode_and_wait
+    mov rax,[ctrl]
+    add rax,0x2000
+    shr rax,32
+    or eax,QMD_REL0_FLAGS_64B
+    mov ecx,[slot_queued]
+.restore:
+    mov rdx,[slot_tails+rcx*8-8]
+    and dword [rdx+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
+    mov [rdx+100],eax
+    dec ecx
+    jnz .restore
+.completed:
+    mov byte [dec_inv_all],1
+    sfence
+    mov eax,[slot_queued]
+    inc eax
+    cmp eax,[slot_largest]
+    jbe .done
+    mov [slot_largest],eax
+.done:
+    ret
+%endif
+
+section .data
+slot_message: db 'Q4_SLOTS completed slots='
+.trace_count: db '00 prefill='
+.trace_prefill: db '00 decode='
+.trace_decode: db '00 chain='
+.trace_chain: db '00',10
+.length equ $-slot_message
+section .text
+slot_step_done:
+    cmp byte [slot_trace],0
+    je slot_done
+%macro SLOT_DIGITS 2
+    mov eax,[%1]
+    mov cl,10
+    div cl
+    add ax,0x3030
+    mov [slot_message.%2],ax
+%endmacro
+    SLOT_DIGITS slot_count,trace_count
+    SLOT_DIGITS slot_prefills,trace_prefill
+    SLOT_DIGITS slot_decodes,trace_decode
+    SLOT_DIGITS slot_largest,trace_chain
+    mov edi,2
+    mov esi,slot_message
+    mov edx,slot_message.length
+    call sys_write_all
     jmp slot_done
-.decode:
-    mov rax,[slot_cursor]
-    mov edi,[rax+work.slot]
-    call slot_select
-    mov edi,[slot_current]
-    mov edi,[slot_token+rdi*4]
-    jmp decode_step_and_head
-.record:
-    mov edi,[slot_current]
-    lea rax,[slot_token+rdi*4]
-    mov [slot_idptr],rax
-    call slot_complete
-    mov rax,[state_va]
-    mov eax,[rax+12]
-    jmp slot_emit
-%endif

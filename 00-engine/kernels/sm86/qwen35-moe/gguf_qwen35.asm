@@ -25,6 +25,9 @@ file_end: resq 1
 data_base: resq 1
 data_bytes: resq 1
 is_qwen4: resb 1
+%ifdef QWEN4_GSQ
+gsq_iq: resb 1
+%endif
 alignb 8
 ple_file_base: resq 1
 ple_file_end: resq 1
@@ -37,8 +40,13 @@ align 4
 ; Each pair describes elements and bytes per GGML block (types 0..30).
 packing: dw 1,4, 1,2, 32,18, 32,20, 0,0, 0,0, 32,22, 32,24, 32,34, 32,36
          dw 256,84, 256,110, 256,144, 256,176, 256,210
+%ifdef QWEN4_GSQ
+         dw 0,0, 256,66, 256,74, 256,98, 0,0, 32,18, 256,110, 256,82, 256,136
+         dw 0,0, 0,0, 0,0, 0,0, 0,0, 256,56, 1,2
+%else
          dw 0,0, 0,0, 0,0, 0,0, 0,0, 32,18, 0,0, 0,0, 256,136
          dw 0,0, 0,0, 0,0, 0,0, 0,0, 0,0, 1,2
+%endif
 key_alignment: db 'general.alignment',0
 key_arch: db 'general.architecture',0
 arch_dense: db 'qwen35',0
@@ -61,6 +69,9 @@ gg_string:
     add rsi, rax
     ret
 gg_open:
+%ifdef QWEN4_GSQ
+    mov byte [gsq_iq],0
+%endif
     call sys_openat_ro
     test rax,rax
     js fail_gguf
@@ -174,6 +185,13 @@ gg_open:
     cmp eax,30
     ja fail_gguf
     mov [r15+tensor.type],eax
+%ifdef QWEN4_GSQ
+    mov ecx,(1<<16)|(1<<17)|(1<<18)|(1<<21)|(1<<22)|(1<<29)
+    bt ecx,eax
+    jnc .not_iq
+    mov byte [gsq_iq],1
+.not_iq:
+%endif
     lea rdi,[packing]
     lea rdi,[rdi+rax*4]
     movzx ecx,word [rdi]
@@ -257,6 +275,13 @@ gg_open:
     jne fail_gguf
     mov byte [is_qwen4],1
 .ok:
+%ifdef QWEN4_GSQ
+    cmp byte [gsq_iq],0
+    je .allowed
+    cmp byte [is_qwen4],1
+    jne fail_gguf
+.allowed:
+%endif
     ret
 ; Create a row-contiguous sub-tensor descriptor in extra_tensors[].
 ; RDI = src tensor*, ESI = first row, EDX = row count -> RAX = new tensor*
@@ -288,7 +313,7 @@ gg_make_slice:
     mov rax,rcx
     ret
 ; Parse an in-memory PLE GGUF shard (RDI = base, RSI = byte_size).
-; Finds per_layer_token_embd.weight (IQ4_NL, type 20) and sets ple_table_base/rows/row_bytes.
+; Finds per_layer_token_embd.weight (IQ4_NL or BF16), 128 elements per row.
 gg_parse_ple_mem:
     push rbx
     push r12
@@ -418,11 +443,15 @@ gg_parse_ple_mem:
     pop rsi
     pop rax
     jne .ptnext
+    cmp rdx,128
+    jne fail_gguf
+    mov edx,256
+    cmp ecx,30                      ; BF16
+    je .row
     cmp ecx,20                      ; IQ4_NL
     jne fail_gguf
-    ; row_bytes = (ne0 / 32) * 18
-    shr rdx,5
-    imul rdx,18
+    mov edx,72
+.row:
     mov r8,r13
     mov r9,rax
     mov r10,rdx
@@ -441,6 +470,15 @@ gg_parse_ple_mem:
     and rsi,rcx
     add rsi,[ple_file_base]
     add rsi,r8
+    jc fail_gguf
+    mov rax,r9
+    mul r10
+    test rdx,rdx
+    jnz fail_gguf
+    add rax,rsi
+    jc fail_gguf
+    cmp rax,[ple_file_end]
+    ja fail_gguf
     mov [ple_table_base],rsi
     mov [ple_table_rows],r9
     mov [ple_row_bytes],r10

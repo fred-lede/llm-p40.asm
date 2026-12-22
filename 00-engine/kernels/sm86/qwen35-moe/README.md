@@ -22,9 +22,157 @@ The loader uploads the native GGUF blocks and builds an aligned signed-byte view
 
 A three-pass GPU router groups selected tokens into compact expert descriptors. For Q4_K Gate and Up, two groups of four warps share an activation tile, accumulate both projections in FP32 and combine their results with SwiGLU in shared memory. The grouped Q5_K Down kernel applies router weights. A separate scatter adds the outputs in rank order. Expert tiles with up to 16 assigned tokens use a narrower HMMA path.
 
+On SM86, `make BUILD=build/walk SASS_DEFINES=-DQ4_MOE_WALK all` groups IQ4_XS Gate and Up
+routes for 3–15 rows. It accepts contiguous
+256-column blocks, up to 256 experts and top-4, 8 or 16 routing. Up to
+four activations share weights for an expert. Results go back to the original
+token and rank before Down. Single-token decode and two-row MTP verification use the existing path.
+Use `--prefill-chunk 8` to exercise this path on longer inputs. Compare
+against a stock build at the same chunk size. Grouping can reduce time to
+first token when rows share experts.
+Run `make test-iq4-walk` to check the grouping and outputs on CPU.
+
 Gated DeltaNet prefill keeps eight state columns per warp in registers. Convolution and recurrent state remain FP32. Full attention stores FP16 K and V by default. The 256-channel FP16 attention kernel evaluates complete aligned 16-query tiles with causal HMMA and online softmax. The vector path handles offsets and tails outside that geometry. Both apply the model's partial RoPE and sigmoid gate. For a single query at position 1,024 or later, eight CTAs split the FP16 cache across 32 warps per head, then merge their online softmax results.
 
 Decode reuses a persistent on-device graph with a single submission per token. Compatible Q8 projections, routed Q4_K Gate and Up, and the Q6_K output head consume per-block Q8 activations with signed DP4A. The router preserves lower expert IDs on ties.
+
+## Experimental Qwen4-35B-A3B GSQ-RCO (SM86)
+
+The opt-in build reads the original `qwen4exp` first split, not a Strata
+repack. Only the routed experts gain IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS and IQ3_S support. Gate and Up must use the same format per layer.
+Each CTA handles four rows, one warp per row. Each warp expands a 256-value
+block from GGUF in registers, consumes FP32 activations and accumulates in
+FP32. Both prefill and decode use indexed expert rows, not a grouped tensor
+core GEMM. IQ3_S issues the activation, index and scale loads together and
+uses exact byte-to-float conversion before applying the sign and scale.
+The fixed GGML codebooks are extracted
+at build time (llama.cpp, MIT); the static executable does not link GGML.
+
+From this directory, set `LLAMA` to a llama.cpp checkout with Qwen4 support,
+`FIRST` to the GSQ-RCO IQ3_S 911-tensor first split, `NGRAM` to the
+standalone BF16 ngram_embedding.safetensors, and `WORK` to an empty scratch
+directory with at least 58 GB free. The converter checks the head ranges
+and multipliers against the first split and copies all 128 shards by index.
+It does not requantize the table. Both engines must use the same two files.
+
+```sh
+make -j4 GGML_COMMON="$LLAMA/ggml/src/ggml-common.h" verify test-gguf-ple build/gsq_probe build/gsq_panel
+python3 -B ../dense/audit_sass.py build/kernels.o build/qwen35
+A="$WORK/model-00001-of-00002.gguf"
+B="$WORK/model-00002-of-00002.gguf"
+cp "$FIRST" "$A"
+python3 -B tests/pack_qwen4_ple.py "$NGRAM" "$A" "$B"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1
+python3 -B tests/test_gsq.py build/gsq_probe "$A" "$LLAMA/build/bin/libggml-base.so" --gpu 0
+build/qwen35 -m "$A" --ple-gguf "$B" --gpu 0 --no-mtp --kv-fp16 --tokens -p 'Name the capital of France.' -n 16
+```
+
+The IQ profile requires PLE for inference and defaults to MTP off. With the
+40-layer split layout (head, BF16 token table, trunk, unused MTP tail),
+the host gathers only the requested embedding rows alongside PLE. The
+four output descriptors are rebased for upload, so all trunk offsets
+and slice views stay unchanged. Other layouts retain full upload. The
+PLE convolution reads the GGUF tap type independently of the host table.
+
+For indexed Qwen4-35B-A3B GSQ-RCO IQ3_S, build with `SASS_DEFINES=-DGSQ_MMQ`
+and the same `GGML_COMMON` as above. Replace `--no-mtp` with `--mtp` to
+opt in to greedy speculative decode (`--temp 0 --kv-fp16`, CLI or chat).
+The engine uploads the full first shard including its BF16 token table and
+Q4_K next-token block 40. Do not replace either trunk tensor with a separate
+draft GGUF. `make test-mtp` with the same build variables plus `MODEL="$A"
+PLE="$B" GPU=0` checks IDs against trunk-only decode. Unsupported MTP
+geometry, sampling and the serving ABI are rejected.
+
+One next-token block is reused autoregressively. The default is one
+proposal and two verify rows. A clean build with `-DMTP_K=2` or `-DMTP_K=3`
+uses three or four verify rows, respectively. For B=2..4 the SM86 verifier
+shares weight loads across rows for planar Q8_0, Q4_K/Q5_K/Q6_K, IQ4_XS
+and K=2048 BF16. A flat Q8_1 grid quantizes all rows of each new input.
+Routed IQ experts expand a weight row once for the slots in its bucket;
+the MMVQ path keeps the integer scale truncations and original slot order.
+Unsupported shapes retain the per-token fallback. The GSQ test includes
+a 4096-token sparse case; pass `--long-ids long.u32` directly to
+`tests/test_mtp.py` to replay a particular 4096-ID fixture.
+Verify preserves the single-row reduction
+order, updates index pools at each live position and selects pools per
+causal row from 2052 KV entries on. The optional prefill Stream-K plan is
+not the decode schedule. Near capacity the engine commits one token at
+a time. In chat, `/stats` reports accepted proposals / draft rounds;
+divide by K as well for the fraction of proposals accepted.
+
+The Q4_K/Q5_K Stream-K minimum term now zeros both operands of unused
+TF32 lanes on an odd tail: zero times an
+uninitialized NaN is not zero. To test that path add
+`SASS_DEFINES=-DGSQ_PACKED_K` to the build. The default remains
+`--no-kq-gemm` because the two paths choose different greedy IDs even
+after fixing the nonfinite values. This is a short-context text path;
+there is no long-context QSA selection. The 16-token France probe keeps
+the original logits, including the sub-threshold cosine against llama.cpp.
+Matching expert probes or greedy IDs alone do not establish parity.
+
+### Short-batch MMQ experiment (SM86 only)
+
+This is an opt-in alternative, not the default and not a parity pass. Use
+the same first split, BF16 PLE shard and GPU environment as above:
+
+```sh
+make -j4 GGML_COMMON="$LLAMA/ggml/src/ggml-common.h" SASS_DEFINES=-DGSQ_MMQ verify test-gguf-ple build/gsq_probe build/gsq_panel build/gsq_group_probe build/gsq_layout_probe
+python3 -B ../dense/audit_sass.py build/kernels.o build/qwen35
+python3 -B tests/test_gsq.py build/gsq_probe "$A" "$LLAMA/build/bin/libggml-base.so" --gpu 0 --q8
+python3 -B tests/test_gsq.py build/gsq_layout_probe "$A" "$LLAMA/build/bin/libggml-base.so" --gpu 0 --q8
+build/gsq_group_probe "$A" 0
+```
+
+The flag enables packed K projections and a separate per-32 Q8 view for
+IQ projections. The Q4_K/Q5_K minimum correction uses a second TF32
+fragment for the bits lost from the scaled minimum. At B=16 the 2048
+to 256 router uses TF32 HMMA; batched BF16 projections round inputs to
+BF16, using HMMA on aligned 2048-wide rows. Single columns keep FP32 X.
+Aligned IQ4_XS projections expand once into the inactive scatter
+workspace as signed LUT bytes and separate half-precision subblock
+multipliers and block scales. Apply the latter only after all eight
+32-wide subblock dots have accumulated. This does not
+convert the GGUF file or persist a second copy of IQ4_XS weights.
+For B=2..16, top-8 of 256, width 2048 and expert width 512, warp
+ballots group slots by expert. Each active warp expands one weight row
+once, reuses it across matching slots and writes results by original
+slot. IQ3_S uses this path for gate/up and down; IQ3_XXS, IQ2_XXS,
+IQ2_XS and IQ2_S support grouped gate/up when the types match. Other
+shapes and projections retain the indexed path. The down reduction keeps
+router rank order. The group probe compares grouped and indexed IQ3_S
+outputs bit for bit for every supported batch size.
+
+At B=16, adjacent HC down and inject views share an IMMA projection.
+Four CTAs per output tile walk pairs of 256-weight blocks and their
+partials are added in order. The four-row tail reads only valid rows.
+HC up uses one warp per 16x16 tile; shared down uses two 256-wide
+partials per tile. HC norm uses 512 threads per 2048-element stream.
+The fused 128-wide DeltaNet path uses float4 Q/K and output reductions
+and eight lanes per state column. These paths require SM86 and GSQ_MMQ.
+With MTP off only the last row needs the last FFN after attention has
+updated the state for every token.
+
+Use `--q8` only with this probe build: it checks the gate/up result
+against CPU-dequantized weights on a rounded input, then checks down
+independently on the rounded GPU gate/up output. Keep the original probe
+without `--q8` for the unrounded build. Q8 rounds half steps away from
+zero. The approximate reciprocals and floating-point reduction order
+are not guaranteed bit-exact against CUDA. This build still misses the
+short-probe cosine and perplexity targets. Rebuild without `-DGSQ_MMQ`
+to restore the prior path.
+
+`build/gsq_panel FIRST PLE IDS.u32 GPU` and the test adapter
+`reference FIRST --panel16 < IDS.u32` each warm up once, reset state and
+emit one little-endian `<QQ16I` record: time through first greedy ID (ns),
+time for 15 more IDs (ns), then the 16 IDs. Prompt size: 1 to 512 tokens.
+
+For a teacher-forced check, run `build/gsq_panel FIRST PLE IDS.u32 GPU ppl`
+and `reference FIRST --ppl < IDS.u32` on the same 17 to 512 raw IDs. Both
+condition on the first 16 and emit one full FP32 logit vector for each
+subsequent target, in order, with no sampling. Compute mean negative log
+likelihood with log-sum-exp and report exp(mean SASS NLL - mean reference
+NLL). Do not include this diagnostic in the throughput measurements.
 
 ## Options
 
@@ -56,15 +204,26 @@ later request. Without a checkpoint, prefill alone does not enable KV
 reuse. This is a pipe operation; HTTP requires a positive token limit.
 Run `make test-serve-replay` on Linux x86-64 without a GPU.
 
-## Paired Down projection
+## Paired and windowed Down projection
 
-On SM86, build with `make SASS_DEFINES=-DQ4_DOWN_PAIR` to share each
-activation load across two adjacent output rows for batches of 2–8 tokens,
-including two-token MTP verification. This requires Qwen4 routed Q4_K Down
-(top 8 of 256 experts, N=2048, K=512, 288 bytes per row) with a 16-byte
-aligned weight address. Single-token decode, other shapes, unaligned weights
-and the shared expert use the existing kernels. Run `make test-q4-down-pair`
-to compare output bits and activation reads against the stock kernel on CPU.
+On SM86, each warp can reuse one activation vector for two adjacent output
+rows of the Qwen4 routed Q4_K Down projection. Both kernels preserve the
+top-8 accumulation order. Choose either flag or build with both:
+
+```sh
+make SASS_DEFINES="-DQ4_DOWN_PAIR -DQ4_DOWN_WINDOWS"
+```
+
+- `-DQ4_DOWN_PAIR` handles batches of 2–8 tokens, including two-token MTP verification.
+- `-DQ4_DOWN_WINDOWS` handles 9–12 and 14–15 tokens. Two windows process
+  alternating groups of four tokens. The input and output addresses must
+  be aligned to 16 and 8 bytes, respectively.
+
+Both paths require 8 of 256 experts, N=2048, K=512, a 288-byte weight
+row and a 16-byte aligned weight address. Single-token decode, batches of
+13 or 16+ tokens, other shapes and the shared expert keep their existing
+dispatch. Run `make test-q4-down-pair test-down-windows` to compare
+output bits and activation reads against the stock kernel on CPU.
 
 ## Greedy pipe lookahead
 
@@ -231,17 +390,54 @@ matvec launches, including a zero input in either slot:
 make test-batch-head
 ```
 
-## Continuous batching across two request slots
+## Continuous batching across resident requests
 
-Build with `make BUILD=dual SASS_DEFINES=-DQ4_MIXED`. Use
-`--slot-stream --no-think` with a generation cap `-n`. This mode disables
-MTP and requires greedy decoding. A trusted parent drives two private
-histories sharing one model. Each slot can advance one prefill chunk or
-one decode token per round. Two simultaneous prefills keep the same chunk
-boundaries as solo runs. Two decode rows share a submission on SM86/89.
-The layers still run in sequence and reuse the same scratch space.
-This lets two requests make progress together without guaranteeing
-higher throughput than independent decodes.
+Build with `-DQ4_MIXED`. A trusted parent drives two private histories by
+default. On SM86/89 choose `--slots 2`, `4`, `8` or `16` at startup.
+SM120 and builds with `-DQ4_BATCH_HEAD` accept only two slots.
+Slot mode disables MTP and requires greedy decoding.
+
+Choose the smallest width that can hold the active requests. Extra slots
+let a parent admit work while other requests decode, and cancel one
+request without restarting its neighbors. They do not parallelize the
+transformer layers. With a backlog of long prompts, interleaving chunks
+can bring forward the first token for queued requests at the expense of
+the first request. For a single stream, use normal decode with MTP when
+the model provides it. For sporadic traffic, start with two slots and
+compare both queue time and completion latency before reserving more.
+
+```sh
+make BUILD=multi SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP" verify
+multi/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16 \
+  --max-seq 2048 --slot-stream --slots 16 -n 32 --slot-trace
+```
+
+Each STEP advances every decoding slot by one token and processes at
+most one chunk of prompt tokens in total when more than two slots are
+configured. With two slots each can prefill one full chunk (default 512). Whole prompt
+chunks that do not fit wait until the next STEP, starting with the first
+deferred slot. SM86/89 links consecutive decode graphs in scheduler order and
+waits for the last argmax. Layers run in sequence and share scratch.
+The model weights are shared. Each slot owns its recurrent state, KV,
+PLE history, and decode graph. VRAM grows linearly with configured slots,
+even when idle: full KV per slot costs 2 × attention layers × max-seq ×
+KV width × bytes per element (2 for FP16, 4 for FP32), before alignment.
+On the host the 16-slot build reserves 4 MiB of .bss for prompt IDs and
+another 4 MiB with SERVE_REPLAY for raw prompts (8 MiB total).
+
+`--slot-trace` writes one line to stderr after each STEP. For example,
+`Q4_SLOTS completed slots=16 prefill=00 decode=16 chain=16` reports 16
+completed decode rows in one submission. `chain` is the largest linked
+group that completed in that STEP, or zero for unlinked work.
+
+Add `-DQ4_BUDGET` to `-DQ4_MIXED` to let **all** planned decode rows
+advance once before the first pending non-final prefill chunk. The next
+STEP must run that entire chunk before any further deferral. Cancelling
+the deferred request clears its turn; cancelling a peer does not. Final
+chunks at the front and prefill-only steps use the normal budget.
+This can bring forward the next token on an active stream at the cost
+of a later first token for the newcomer. It does not bound the longest
+gap between tokens. Run `make test-slots` for all four slot counts.
 
 Add `-DSERVE_REPLAY` to skip tokenization and the ID copy when BEGIN
 repeats the last admitted prompt byte for byte in the same slot. This
@@ -253,22 +449,24 @@ slot reuse and context overflow through the slot HTTP protocol.
 With the demand-backed KV implementation installed, add `-DPAGED_KV` to
 map each slot independently as its context grows. Each slot retains its
 own mappings on cancellation. When `kv_cover.inc` is present, `make test-slots`
-also checks both K and V addresses as a second slot joins and grows.
+also checks K and V addresses as 16 slots grow in different orders.
 
-Write little-endian u32 triples (operation, slot 0/1, payload length).
-BEGIN (1) admits a free slot with UTF-8 prompt bytes. STEP (2) advances
-all live slots. CANCEL (3) releases one. Only BEGIN takes a payload.
+Write little-endian u32 triples (operation, zero-based slot, payload length).
+Use a slot below the configured count for every command, including STEP.
+BEGIN (1) admits a free slot with UTF-8 prompt bytes. STEP (2) runs
+one scheduler round. CANCEL (3) releases one. Only BEGIN takes a payload.
 Graph initialization caps max-seq at 65,536. Admission also checks the
 65,536-ID slot capacity and requires prompt plus generation to fit max-seq.
 A rejected command emits (0xfffffffe, requested slot) before the normal
 live mask. The engine consumes the declared payload and keeps active
 requests intact. Truncated frames and transport failures remain fatal.
 Read (slot, token ID) u32 pairs through (0xffffffff, live mask) at startup
-and after every command. Drain each reply before sending another command.
+and after every command. Bit `i` marks slot `i` as live. Match tokens by slot
+ID regardless of reply order. Drain each reply before sending another command.
 Close stdin to exit.
 
 Run `make test-slots` for the CPU fixture. For real weights run
-`python3 tests/test_slot_stream.py dual/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16`.
+`python3 tests/test_slot_stream.py multi/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16`.
 Insert `compare-prefill` before the engine path to compare each slot's
 token IDs alone and together, on fresh slots and after reuse. Use
 `--max-seq 4096` and the default 512-token prefill chunk.
@@ -276,10 +474,12 @@ token IDs alone and together, on fresh slots and after reuse. Use
 Add `-DQ4_HTTP` to enable a piece stream with per-request limits for
 a local serving process. No HTTP server is required to use the protocol.
 
-The parent supplies `--slot-http --no-think`. The separate `--slot-stream` protocol still returns token IDs.
+The parent supplies `--slot-http --no-think`. A custom parent can set
+`--slots` as above. The bundled HTTP server drives two slots.
+The separate `--slot-stream` protocol still returns token IDs.
 Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
 BEGIN (1) adds a u32 generation limit (1 to 2048) followed by the counted prompt.
-STEP (2) advances all live slots; CANCEL (3) releases one. Both have
+STEP (2) runs one scheduler round; CANCEL (3) releases one. Both have
 zero byte count. Replies reuse the 16-byte header from engine ABI v1:
 TOKEN has the slot index as ID and one decoded piece as payload.
 An ACK at startup and after each command carries the live bitmask as ID.

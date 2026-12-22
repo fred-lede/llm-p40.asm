@@ -1374,6 +1374,7 @@ k_gemm_imma_64x128_q8_0:
 ; ============================================================================
 align 256
 k_gemm_imma_16x16_sk4_q8_0:
+%macro GSQ_SK4_BODY 1-2 0
 %ifdef SASS_SM120
     S_CCTL_IVALL                                        ; SM120: L1 invalidate before X loads (PORTING_SM120 3.6)
 %endif
@@ -1421,7 +1422,40 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_IADD3_I           R22, R23, 0x200, RZ, CTRL_ALU(4)    ; s_store_b_off
 
     ; K byte offset for warp w + chunk: R12 = w*32 + chunk*16
-    S_SHL_I             R12, R6, 5, CTRL_ALU(6)
+%ifdef GSQ_MMQ
+    ; Contiguous K ranges per warp. Accumulate adjacent 32-value
+    ; products in order instead of interleaving every fourth group.
+    %assign step_k 1
+    %if %2
+        SPECIAL R60,SR_CTAID_Z
+        S_MOV_I R30,4,ALU
+        S_SHL_I R61,R6,2,ALU
+        S_IMAD_I R61,R60,16,R61,ALU
+    %elif %1 = 4
+        ; Few-row IQ4_XS: a warp takes 8 or 16 consecutive subblocks,
+        ; then skips the other three warps' shares.
+        S_MOV_C0 R62,0x198,ALU
+        S_IMAD_R R61,R6,R62,RZ,ALU
+        S_IMAD_I R63,R62,3,RZ,ALU
+        S_IADD3_I R62,R62,-1,RZ,ALU
+        %assign x 0
+        %rep 8
+            S_MOV_I (R64+x),0,CTRL_ALU(1)
+            %assign x x+1
+        %endrep
+    %else
+        ; The 4096-wide Q8_0 MMQ-few projection interleaves two
+        ; 512-value runs per warp. Other widths use contiguous quarters.
+        S_ISETP_U32_I CMP_EQ,P6,R4,4096,CTRL_YLD(13)
+        S_IMAD_R R61,R6,R30,RZ,ALU
+        S_IMAD_I R61,R6,16,RZ,ALU,PRED_P6
+    %endif
+    %define GLOBAL_WARP R61
+%else
+    %assign step_k 4
+    %define GLOBAL_WARP R6
+%endif
+    S_SHL_I             R12, GLOBAL_WARP, 5, CTRL_ALU(6)
     S_IMAD_I            R12, R9, 16, R12, CTRL_ALU(6)
 
     ; Global B pointer R48:R49 = X_q8_va + (bn_idx*16 + row)*K + w*32 + chunk*16
@@ -1444,7 +1478,7 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_MOV_C0            R53, 0x16c, CTRL_ALU(6)
     S_IMAD_I            R11, R1, 16, R3, CTRL_ALU(6)
     S_IMAD_WIDE_U32_R   R52, R11, R5, R52, CTRL_ALU(6)
-    S_IMAD_I            R12, R6, 2, R4, CTRL_ALU(6)         ; K + w*2
+    S_IMAD_I            R12, GLOBAL_WARP, %1, R4, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R52, R12, 1, R52, CTRL_ALU(6)
 
     ;   sx_ptr (R16:R17) = X_sc_va + ((bn_idx*16 + (lane - 16))*n_k_blks + w)*4
@@ -1452,7 +1486,8 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_MOV_C0            R17, 0x17c, CTRL_ALU(6)
     S_IADD3_I           R11, R3, -16, RZ, CTRL_ALU(6)       ; lane - 16
     S_IMAD_I            R11, R2, 16, R11, CTRL_ALU(6)       ; bn_idx*16 + (lane-16)
-    S_IMAD_R            R11, R11, R14, R6, CTRL_ALU(6)      ; * n_k_blks + w
+    S_IMAD_R            R11, R11, R14, GLOBAL_WARP, CTRL_ALU(6)
+    %undef GLOBAL_WARP
     S_IMAD_WIDE_U32_I   R16, R11, 4, R16, CTRL_ALU(6)
     S_MOV_R             R52, R16, CTRL_ALU(1), PRED_P3
     S_MOV_R             R53, R17, CTRL_ALU(6), PRED_P3
@@ -1498,19 +1533,25 @@ k_gemm_imma_16x16_sk4_q8_0:
     ; --- PROLOGUE: Load iter 0 (k = w) -> Stage 0, advance +4 blocks, flip write stage ---
     S_LDG_E_128         R44, R48, 0, CTRL_WR(0, 1)          ; B[k=w] (all 128 threads!)
     S_LDG_E_128         R40, R50, 0, CTRL_WR(0, 1)          ; A[k=w] (all 128 threads!)
+%if %1 = 4
+    S_LDG_E             R54, R52, 0, CTRL_WR(1, 4)
+%else
     S_LDG_E_U16         R54, R52, 0, CTRL_WR(1, 1), PRED_P2 ; sw[k=w]
     S_LDG_E             R54, R52, 0, CTRL_WR(1, 4), PRED_P3 ; sx[k=w]
+%endif
 
     S_STS_128           R22, 0, R44, CTRL_RD_WAIT(5, 1, 2)
     S_STS_128           R23, 0, R40, CTRL_RD_WAIT(5, 1, 2)
+%if %1 = 2
     S_F16_TO_F32_H0     R54, R54, CTRL_WAIT(2, 6), PRED_P2
+%endif
     S_STS               R24, 0, R54, CTRL_RD_WAIT(5, 2, 2)
 
     ; Wait bar 0+1+5 (mask=35) before advancing global pointers (+128B A/B, +8B sw, +16B sx)
-    S_IMAD_WIDE_U32_I   R48, R31, 128, R48, CTRL_WAIT(35, 1)
-    S_IMAD_WIDE_U32_I   R50, R31, 128, R50, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R52, R31, 8,   R52, CTRL_ALU(1), PRED_P2
-    S_IMAD_WIDE_U32_I   R52, R31, 16,  R52, CTRL_ALU(1), PRED_P3
+    S_IMAD_WIDE_U32_I   R48, R31, 32*step_k,R48, CTRL_WAIT(35, 1)
+    S_IMAD_WIDE_U32_I   R50, R31, 32*step_k,R50, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R52, R31, step_k*%1,R52, CTRL_ALU(1), PRED_P2
+    S_IMAD_WIDE_U32_I   R52, R31, 4*step_k, R52, CTRL_ALU(1), PRED_P3
     S_LOP3_I            R22, R22, 0x1000, LOP3_XOR, CTRL_ALU(1)
     S_LOP3_I            R23, R23, 0x1000, LOP3_XOR, CTRL_ALU(1)
     S_LOP3_I            R24, R24, 0x0200, LOP3_XOR, CTRL_ALU(6)
@@ -1524,8 +1565,12 @@ k_gemm_imma_16x16_sk4_q8_0:
 
     S_LDG_E_128         R44, R48, 0, CTRL_WR(0, 1)
     S_LDG_E_128         R40, R50, 0, CTRL_WR(0, 1)
+%if %1 = 4
+    S_LDG_E             R54, R52, 0, CTRL_WR(1, 2)
+%else
     S_LDG_E_U16         R54, R52, 0, CTRL_WR(1, 1), PRED_P2
     S_LDG_E             R54, R52, 0, CTRL_WR(1, 2), PRED_P3
+%endif
 
 .g16sk_no_pf:
     S_LDSM_16_M88_4     R0, R25, 0x000, CTRL_WR(2, 1)       ; A0 -> R0..R3
@@ -1543,10 +1588,55 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_NOP               CTRL_ALU(6)
 
     ; Accumulate IMMA #0 into R32..R35 (wait bars 4+5 = mask 48)
+%if %1 = 4
+    S_F16_TO_F32_H1 R60,R8,CTRL_WAIT(48,1)
+    S_F16_TO_F32_H1 R61,R9,CTRL_ALU(1)
+    S_F16_TO_F32_H0 R8,R8,CTRL_ALU(1)
+    S_F16_TO_F32_H0 R9,R9,CTRL_ALU(1)
+    S_LOP3_I R10,R29,7,LOP3_AND,ALU
+    S_ISETP_U32_I CMP_EQ,P0,R10,0,CTRL_YLD(13)
+    %assign x 0
+    %rep 8
+        S_I2F_S32 (R12+x),(R12+x),CTRL_ALU(1)
+        %assign x x+1
+    %endrep
+    %assign x 0
+    %rep 8
+        S_FMUL_R (R12+x),(R12+x),(R8+((x/2)&1)),CTRL_ALU(1)
+        %assign x x+1
+    %endrep
+    %assign x 0
+    %rep 8
+        S_FFMA_R (R64+x),(R12+x),(R56+(x&1)+2*(x/4)),(R64+x),CTRL_ALU(1)
+        %assign x x+1
+    %endrep
+    S_BRA .xs_more,PRED_NP0
+    %assign x 0
+    %rep 8
+        S_FFMA_R (R32+x),(R64+x),(R60+((x/2)&1)),(R32+x),CTRL_ALU(1)
+        %assign x x+1
+    %endrep
+    %assign x 0
+    %rep 8
+        S_MOV_I (R64+x),0,CTRL_ALU(1)
+        %assign x x+1
+    %endrep
+.xs_more:
+%else
     S_I2F_S32           R12, R12, CTRL_WAIT(48, 1)
     S_I2F_S32           R13, R13, CTRL_ALU(1)
     S_I2F_S32           R14, R14, CTRL_ALU(1)
     S_I2F_S32           R15, R15, CTRL_ALU(3)
+%ifdef GSQ_MMQ
+    S_FMUL_R            R12, R12, R8, CTRL_ALU(1)
+    S_FMUL_R            R13, R13, R8, CTRL_ALU(1)
+    S_FMUL_R            R14, R14, R9, CTRL_ALU(1)
+    S_FMUL_R            R15, R15, R9, CTRL_ALU(3)
+    S_FFMA_R            R32, R12, R56, R32, CTRL_ALU(1)
+    S_FFMA_R            R33, R13, R57, R33, CTRL_ALU(1)
+    S_FFMA_R            R34, R14, R56, R34, CTRL_ALU(1)
+    S_FFMA_R            R35, R15, R57, R35, CTRL_ALU(1)
+%else
     S_FMUL_R            R12, R12, R56, CTRL_ALU(1)
     S_FMUL_R            R13, R13, R57, CTRL_ALU(1)
     S_FMUL_R            R14, R14, R56, CTRL_ALU(1)
@@ -1555,12 +1645,23 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_FFMA_R            R33, R13, R8,  R33, CTRL_ALU(1)
     S_FFMA_R            R34, R14, R9,  R34, CTRL_ALU(1)
     S_FFMA_R            R35, R15, R9,  R35, CTRL_ALU(1)
+%endif
 
     ; Accumulate IMMA #1 into R36..R39
     S_I2F_S32           R16, R16, CTRL_ALU(1)
     S_I2F_S32           R17, R17, CTRL_ALU(1)
     S_I2F_S32           R18, R18, CTRL_ALU(1)
     S_I2F_S32           R19, R19, CTRL_ALU(3)
+%ifdef GSQ_MMQ
+    S_FMUL_R            R16, R16, R8, CTRL_ALU(1)
+    S_FMUL_R            R17, R17, R8, CTRL_ALU(1)
+    S_FMUL_R            R18, R18, R9, CTRL_ALU(1)
+    S_FMUL_R            R19, R19, R9, CTRL_ALU(3)
+    S_FFMA_R            R36, R16, R58, R36, CTRL_ALU(1)
+    S_FFMA_R            R37, R17, R59, R37, CTRL_ALU(1)
+    S_FFMA_R            R38, R18, R58, R38, CTRL_ALU(1)
+    S_FFMA_R            R39, R19, R59, R39, CTRL_ALU(2)
+%else
     S_FMUL_R            R16, R16, R58, CTRL_ALU(1)
     S_FMUL_R            R17, R17, R59, CTRL_ALU(1)
     S_FMUL_R            R18, R18, R58, CTRL_ALU(1)
@@ -1569,20 +1670,45 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_FFMA_R            R37, R17, R8,  R37, CTRL_ALU(1)
     S_FFMA_R            R38, R18, R9,  R38, CTRL_ALU(1)
     S_FFMA_R            R39, R19, R9,  R39, CTRL_ALU(2)
+%endif
+%endif
 
     S_BRA               .g16sk_k_done, PRED_NP4, CTRL_ALU(5)
 
     ; Store prefetched k+4 into write stage, advance ptrs, flip stage bits, 1 BAR.SYNC!
     S_STS_128           R22, 0, R44, CTRL_RD_WAIT(5, 1, 2)
     S_STS_128           R23, 0, R40, CTRL_RD_WAIT(5, 1, 2)
+%if %1 = 2
     S_F16_TO_F32_H0     R54, R54, CTRL_WAIT(2, 6), PRED_P2
+%endif
     S_STS               R24, 0, R54, CTRL_RD_WAIT(5, 2, 2)
 
-    S_IMAD_WIDE_U32_I   R48, R31, 128, R48, CTRL_WAIT(35, 1)
-    S_IMAD_WIDE_U32_I   R50, R31, 128, R50, CTRL_ALU(1)
-    S_IMAD_WIDE_U32_I   R52, R31, 8,   R52, CTRL_ALU(1), PRED_P2
-    S_IMAD_WIDE_U32_I   R52, R31, 16,  R52, CTRL_ALU(1), PRED_P3
+    S_IMAD_WIDE_U32_I   R48, R31, 32*step_k,R48, CTRL_WAIT(35, 1)
+    S_IMAD_WIDE_U32_I   R50, R31, 32*step_k,R50, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R52, R31, step_k*%1,R52, CTRL_ALU(1), PRED_P2
+    S_IMAD_WIDE_U32_I   R52, R31, 4*step_k, R52, CTRL_ALU(1), PRED_P3
 
+%if %1 = 4
+    ; The loaded data are one step ahead of compute.
+    S_IADD3_I R10,R29,1,RZ,ALU
+    S_LOP3_R R10,R10,R62,LOP3_AND,ALU
+    S_ISETP_U32_I CMP_EQ,P0,R10,0,CTRL_YLD(13)
+    S_IMAD_WIDE_U32_I R48,R63,32,R48,CTRL_ALU(1),PRED_P0
+    S_IMAD_WIDE_U32_I R50,R63,32,R50,CTRL_ALU(1),PRED_P0
+    S_IMAD_WIDE_U32_I R52,R63,4,R52,CTRL_ALU(4),PRED_P0
+%elifdef GSQ_MMQ
+%if !%2
+    ; R29 counts the previous tile. The just-issued LDG was number 16.
+    S_ISETP_U32_I CMP_EQ,P0,R29,15,CTRL_YLD(13)
+    S_BRA .g16sk_no_gap,PRED_NP6
+    S_BRA .g16sk_no_gap,PRED_NP0
+    S_IMAD_WIDE_U32_I R48,R31,1536,R48,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R50,R31,1536,R50,CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I R52,R31,96,R52,CTRL_ALU(1),PRED_P2
+    S_IMAD_WIDE_U32_I R52,R31,192,R52,CTRL_ALU(4),PRED_P3
+.g16sk_no_gap:
+%endif
+%endif
     S_LOP3_I            R22, R22, 0x1000, LOP3_XOR, CTRL_ALU(1)
     S_LOP3_I            R23, R23, 0x1000, LOP3_XOR, CTRL_ALU(1)
     S_LOP3_I            R25, R25, 0x1000, LOP3_XOR, CTRL_ALU(1)
@@ -1628,6 +1754,9 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_MOV_C0            R15, 0x184, CTRL_ALU(1)
     S_MOV_C0            R16, 0x188, CTRL_ALU(1)             ; M
     S_MOV_C0            R17, 0x194, CTRL_ALU(6)             ; add_res
+%if %2
+    S_IMAD_WIDE_U32_I R12,R60,16384,R12,ALU
+%endif
     S_LDG_E             R18, R14, 16, CTRL_WR(4, 4)         ; batch_B
 
     S_ISETP_U32_I       CMP_NE, P5, R17, 0, CTRL_ALU(4)     ; P5 = (add_res != 0)
@@ -1650,8 +1779,14 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_IMAD_R            R30, R22, R16, RZ, CTRL_ALU(6)      ; b_glob0 * M
     S_IMAD_WIDE_U32_I   R28, R30, 4, R12, CTRL_ALU(6)       ; &Y[b_glob0, m_glob]
     S_FADD_R            R24, R24, R25, CTRL_WAIT(1, 1)
+%ifdef GSQ_MMQ
+    S_NOP CTRL_ALU(3)
+    S_FADD_R R24,R24,R26,CTRL_ALU(4)
+    S_FADD_R R24,R24,R27,CTRL_ALU(4)
+%else
     S_FADD_R            R26, R26, R27, CTRL_ALU(4)
     S_FADD_R            R24, R24, R26, CTRL_ALU(4)
+%endif
     S_BRA               .g16sk_st0, PRED_NP5, CTRL_ALU(5)
     S_LDG_E             R31, R28, 0, CTRL_WR(1, 4)
     S_FADD_R            R24, R24, R31, CTRL_WAIT(2, 6)
@@ -1671,8 +1806,14 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_IMAD_R            R30, R22, R16, RZ, CTRL_ALU(6)        ; b_glob1 * M
     S_IMAD_WIDE_U32_I   R28, R30, 4, R12, CTRL_ALU(6)         ; &Y[b_glob1, m_glob]
     S_FADD_R            R24, R24, R25, CTRL_WAIT(1, 1)
+%ifdef GSQ_MMQ
+    S_NOP CTRL_ALU(3)
+    S_FADD_R R24,R24,R26,CTRL_ALU(4)
+    S_FADD_R R24,R24,R27,CTRL_ALU(4)
+%else
     S_FADD_R            R26, R26, R27, CTRL_ALU(4)
     S_FADD_R            R24, R24, R26, CTRL_ALU(4)
+%endif
     S_BRA               .g16sk_st1, PRED_NP5, CTRL_ALU(5)
     S_LDG_E             R31, R28, 0, CTRL_WR(1, 4)
     S_FADD_R            R24, R24, R31, CTRL_WAIT(2, 6)
@@ -1683,6 +1824,42 @@ k_gemm_imma_16x16_sk4_q8_0:
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     S_PAD_256
+%endmacro
+    GSQ_SK4_BODY 2
+%ifdef GSQ_MMQ
+    ; IQ4_XS: exact LUT bytes and separate scale-32 / block d.
+    KERNEL k_gemm_iq4xs_16x16
+    GSQ_SK4_BODY 4
+    KERNEL k_gsq_hc_partial
+    GSQ_SK4_BODY 2,1
+    KERNEL k_gsq_hc_reduce
+    SPECIAL R0,SR_TID_X
+    SPECIAL R1,SR_CTAID_X
+    PTR R4,0
+    PTR R6,1
+    S_IMAD_I R1,R1,128,R0,ALU
+    ADDR R4,R4,R1,4
+    ADDR R6,R6,R1,4
+    %assign p 0
+    %rep 16
+        S_LDG_E (R8+p),R4,p*16384,CTRL_WR(p/4,2)
+        %assign p p+1
+    %endrep
+    S_NOP CTRL_WAIT(15,1)
+    %assign nsum 8
+    %rep 4
+        %assign p 0
+        %rep nsum
+            S_FADD_R (R8+p),(R8+p),(R8+p+nsum),CTRL_ALU(4)
+            %assign p p+1
+        %endrep
+        %assign nsum nsum/2
+    %endrep
+    S_NOP ALU
+    PUT R6,0,R8
+    FINISH
+%endif
+%unmacro GSQ_SK4_BODY 1-2
 
 ; ============================================================================
 ; PREFILL KERNEL 6: k_qk_norm_rope_kv_batch
@@ -3604,4 +3781,3 @@ k_swiglu_batch_f32:
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
     S_PAD_256
-

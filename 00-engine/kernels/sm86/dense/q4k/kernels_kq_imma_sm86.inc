@@ -296,14 +296,28 @@ k_q8_sums_batch:
         %assign _d (_d >> 1)
     %endrep
     S_MUFU              MUFU_RCP, R27, R24, CTRL_WR(2, 1)
+%ifdef GSQ_MMQ
+    S_FSETP_R           CMP_GT, P2, R24, RZ, CTRL_YLD(13)
+    S_FMUL_I            R27, R27, 0x42fe0000, CTRL_WAIT(4, 6)
+    XU MUFU_RCP,R26,R27
+    S_FSEL_R            R27, R27, RZ, P2, CTRL_ALU(6)
+%else
     S_FMUL_I            R26, R24, 0x3c010204, CTRL_ALU(1)   ; sx = amax / 127
     S_FSETP_R           CMP_GT, P2, R24, RZ, CTRL_YLD(13)
     S_FSEL_R            R27, R27, RZ, P2, CTRL_WAIT(4, 6)
     S_FMUL_I            R27, R27, 0x42fe0000, CTRL_ALU(6)   ; 127 / amax
+%endif
     S_FMUL_R            R20, R20, R27, CTRL_ALU(1)
     S_FMUL_R            R21, R21, R27, CTRL_ALU(1)
     S_FMUL_R            R22, R22, R27, CTRL_ALU(1)
     S_FMUL_R            R23, R23, R27, CTRL_ALU(6)
+%ifdef GSQ_MMQ
+    GSQ_ROUNDF R20,R36,R27,4
+    S_MOV_R             R24,R20,CTRL_ALU(1)
+    S_MOV_R             R25,R21,CTRL_ALU(1)
+    S_MOV_R             R28,R22,CTRL_ALU(1)
+    S_MOV_R             R29,R23,CTRL_ALU(4)
+%else
     S_FADD_I            R20, R20, 0x4b400000, CTRL_ALU(1)   ; to the nearest int, ties to even
     S_FADD_I            R21, R21, 0x4b400000, CTRL_ALU(1)
     S_FADD_I            R22, R22, 0x4b400000, CTRL_ALU(1)
@@ -312,6 +326,7 @@ k_q8_sums_batch:
     S_IADD3_I           R25, R21, -0x4b400000, RZ, CTRL_ALU(1)
     S_IADD3_I           R28, R22, -0x4b400000, RZ, CTRL_ALU(1)
     S_IADD3_I           R29, R23, -0x4b400000, RZ, CTRL_ALU(1)
+%endif
     S_PRMT_I            R20, R20, 0x0040, R21, CTRL_ALU(1)
     S_PRMT_I            R22, R22, 0x0040, R23, CTRL_ALU(4)
     S_IADD3_R           R24, R24, R25, R28, CTRL_ALU(1)
@@ -333,7 +348,15 @@ k_q8_sums_batch:
     S_LOP3_I            R28, R28, 1, LOP3_AND, CTRL_ALU(4)
     S_IMAD_WIDE_U32_R   R34, R29, R14, R18, CTRL_ALU(6)
     S_IMAD_WIDE_U32_I   R34, R28, 4, R34, CTRL_ALU(6)       ; &XS[step][b] + 4 half
+%ifdef GSQ_MMQ
+    S_STG_E             R32, 0, R26, CTRL_RD(3, 2), PRED_P5 ; sx
+    ; Retain D4 in sc, but use the MMQ half2 (scale, sum) in XS.
+    S_F32_TO_F16_PACK   R27, R25, R26, CTRL_WAIT(8, 6)
+    S_F16_TO_F32_H0     R26, R27, CTRL_ALU(1)
+    S_F16_TO_F32_H1     R25, R27, CTRL_ALU(6)
+%else
     S_STG_E             R32, 0, R26, CTRL_RD(3, 1), PRED_P5 ; sx
+%endif
     S_STG_E             R34, 0, R26, CTRL_RD(3, 1), PRED_P5 ; XS sx
     S_STG_E             R34, 8, R25, CTRL_RD(3, 1), PRED_P5 ; XS ss
     S_IADD3_I           R16, R16, 1024, RZ, CTRL_ALU(1)
@@ -503,8 +526,8 @@ k_swiglu_quant_q8_xs_batch:
 %endmacro
 
 ; Minimum term of one BK=64 step on TF32 tensor cores, into the accumulators:
-; acc[row, tok] += sum_k {-mw0, -mw1, x, x}[row] * {ss0, ss1, 0, 0}[tok]
-; (m16n8k4; t < 2 supplies the previous stage, t >= 2 the current one).
+; acc[row, tok] += sum_k {-mw0, -mw1, -mw2, -mw3}[row] * {ss0, ss1, ss2, ss3}[tok].
+; For an odd tail lanes t < 2 have no preceding step to contribute.
 %macro KQ4_MIN_TF32 0
     S_ISUB_R            R8, R113, R59, CTRL_ALU(6)          ; steps done in this range
     S_LOP3_I            R8, R8, 1, LOP3_AND, CTRL_ALU(6)
@@ -540,6 +563,20 @@ k_swiglu_quant_q8_xs_batch:
     S_LDS               R2, R34, 256, CTRL_WR(3, 1)
     S_LDS               R3, R34, 384, CTRL_WR(3, 2)
 %%go:
+%ifdef GSQ_MMQ
+    ; The DS4 correction sum is FP16-exact, but dmin * m is not:
+    ; multiplying the half by a six-bit integer extends its significand.
+    ; HMMA.TF32 ignores the low 13 bits. Recover their contribution as
+    ; a second, exactly representable A fragment (including negative dmin).
+    S_LOP3_I R8,R0,0xffffe000,LOP3_AND,CTRL_WAIT(8,1)
+    S_LOP3_I R9,R1,0xffffe000,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I R10,R2,0xffffe000,LOP3_AND,CTRL_ALU(1)
+    S_LOP3_I R11,R3,0xffffe000,LOP3_AND,CTRL_ALU(4)
+    S_FSUB_R R8,R0,R8,CTRL_ALU(1)
+    S_FSUB_R R9,R1,R9,CTRL_ALU(1)
+    S_FSUB_R R10,R2,R10,CTRL_ALU(1)
+    S_FSUB_R R11,R3,R11,CTRL_ALU(4)
+%endif
     S_HMMA_1684_TF32    R64, R0, R4, R64, CTRL_WAIT(8, 2)
     S_HMMA_1684_TF32    R68, R0, R5, R68, CTRL_ALU(2)
     S_HMMA_1684_TF32    R72, R0, R6, R72, CTRL_ALU(2)
@@ -548,6 +585,16 @@ k_swiglu_quant_q8_xs_batch:
     S_HMMA_1684_TF32    R84, R2, R5, R84, CTRL_ALU(2)
     S_HMMA_1684_TF32    R88, R2, R6, R88, CTRL_ALU(2)
     S_HMMA_1684_TF32    R92, R2, R7, R92, CTRL_ALU(8)
+%ifdef GSQ_MMQ
+    S_HMMA_1684_TF32 R64,R8,R4,R64,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R68,R8,R5,R68,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R72,R8,R6,R72,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R76,R8,R7,R76,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R80,R10,R4,R80,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R84,R10,R5,R84,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R88,R10,R6,R88,CTRL_ALU(2)
+    S_HMMA_1684_TF32 R92,R10,R7,R92,CTRL_ALU(8)
+%endif
     S_BAR_SYNC          CTRL_ALU(6)                         ; lanes t < 2 read the stage the next STORE overwrites
 %%skip:
 %endmacro
@@ -1336,4 +1383,3 @@ k_kq_fixup:
     EMIT_KQ_FIXUP
     S_END_KERNEL
     S_PAD_256
-

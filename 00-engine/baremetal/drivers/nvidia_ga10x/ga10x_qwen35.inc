@@ -9,13 +9,12 @@
 ; ============================================================================
 
 %define Q35_SUPER_OFF       0x06800000          ; 104 MiB fixed superblock offset in ISO/USB
-%define Q35_ARENA_PAGES     8192                ; 32 MiB CPU arena mapped at VA 0x400000
 %define Q35_SYSPOOL_PAGES   16384               ; 64 MiB identity-mapped coherent sysmem pool
 %define Q35_READ_CHUNK      (2 * 1024 * 1024)   ; 2 MiB BlockIO chunks (safe for real UEFI USB xHCI)
 
 ; ----------------------------------------------------------------------------
 ; load_qwen35_payloads() - called BEFORE ExitBootServices (replaces M0 MODEL.DAT)
-; Loads GSP.DAT from FAT ESP, allocates 32 MiB engine arena + 32 MiB sysmem
+; Loads GSP.DAT from FAT ESP, allocates engine arena + 64 MiB sysmem
 ; pool, and streams arbitrary-size (>4 GiB) GGUF from BlockIO into RAM!
 ; ----------------------------------------------------------------------------
 ; q35_pick_model() -> rcx = the chosen model's {gguf_size, gguf_off, ple_size, ple_off}
@@ -173,7 +172,7 @@ load_qwen35_payloads:
     call efi_call
     checked
 
-    ; 2. Allocate 32 MiB engine arena (mapped to VA 0x400000 in build_tables)
+    ; 2. Allocate engine arena (mapped to VA 0x400000 in build_tables)
     xor edi,edi                         ; AllocateAnyPages
     mov esi,2                           ; EfiLoaderData
     mov edx,Q35_ARENA_PAGES
@@ -181,7 +180,7 @@ load_qwen35_payloads:
     boot_call 40
     checked
 
-    ; 3. Allocate 32 MiB identity-mapped coherent sysmem pool (<40-bit PA == GPU VA!)
+    ; 3. Allocate 64 MiB identity-mapped coherent sysmem pool (<40-bit PA == GPU VA!)
     xor edi,edi
     mov esi,2
     mov edx,Q35_SYSPOOL_PAGES
@@ -459,11 +458,11 @@ load_qwen35_payloads:
 ; Returns rax >= 0 on success; rax < 0 when RAM runs out, with the bytes it
 ; could place in q35_ple_tmp.
 ; ----------------------------------------------------------------------------
-; 160 MiB kept free while placing PLE: 128 MiB for later allocations (16 MiB
-; page tables, memory map, and 80+ MiB frame_alloc copies GSP into) plus 32 MiB
-; so even a full overlap with the [4 MiB, 36 MiB) engine window excluded by
+; Keep 128 MiB for later allocations (16 MiB page tables, memory map, and
+; 80+ MiB frame_alloc copies GSP into) plus the size of the engine arena
+; so even a full overlap with the engine window excluded by
 ; runtime.inc:frame_alloc still leaves 128 MiB of runtime-usable pages.
-%define Q35_PLE_RESERVE_PAGES 40960
+%define Q35_PLE_RESERVE_PAGES (128 * 256 + Q35_ARENA_PAGES)
 
 q35_alloc_ple:
     push rbx
@@ -743,7 +742,7 @@ ga102_run_qwen35:
     mov [bm_vram_va_cur],rax
     mov [bm_vram_va_mapped],rax
 
-    ; Zero 32 MiB mapped engine arena at VA 0x400000..0x2400000
+    ; Zero the entire mapped engine arena, including BSS
     mov edi,0x400000
     mov ecx,(Q35_ARENA_PAGES * 4096) / 8
     xor eax,eax

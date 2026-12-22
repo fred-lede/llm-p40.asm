@@ -1,6 +1,6 @@
 ; gg_parse_ple_mem on a small in-memory PLE GGUF: u32 metadata (including
 ; general.alignment) must be skipped by its own type and count, the
-; alignment must be applied, and the IQ4_NL table found. Exits 0 on
+; alignment must be applied, and IQ4_NL and BF16 tables found. Exits 0 on
 ; success, 1 on a wrong result, 2 through fail_gguf.
 bits 64
 default rel
@@ -27,10 +27,10 @@ ple:
     gstr "per_layer_token_embd.weight"
     dd 2                                ; ndim
     dq 128, 10                          ; ne0, ne1
-    dd 20                               ; IQ4_NL
+ple_type: dd 20                         ; IQ4_NL
     dq 0                                ; offset
 ple_hdr_end:
-    times 64 + 10*72 db 0
+    times 64 + 10*256 db 0
 ple_end:
 
 section .text
@@ -51,6 +51,15 @@ _start:
     jne exit
     mov edi,4
     cmp qword [ple_row_bytes],72        ; 128 / 32 * 18
+    jne exit
+    mov dword [ple_type],30
+    lea rdi,[ple]
+    mov esi,ple_end - ple
+    call gg_parse_ple_mem
+    mov edi,5
+    cmp qword [ple_row_bytes],256       ; 128 BF16s
+    jne exit
+    cmp qword [ple_table_rows],10
     jne exit
     xor edi,edi
 exit:

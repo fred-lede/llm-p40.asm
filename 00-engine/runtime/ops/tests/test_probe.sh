@@ -51,6 +51,7 @@ for o in --chat "--temp 0.7" --serve-abi; do
 	run key-len.gguf dense "an option the op runtime does not take" --kv-fp16 $o
 done
 run qwen35.gguf hybrid "the op runtime keeps the KV cache in FP16 (--kv-fp16)"
+run qwen4exp.gguf hybrid "an option the op runtime does not take" --ple-gguf ple.gguf --kv-fp16
 run qwen35moe.gguf hybrid "the op runtime keeps the KV cache in FP16 (--kv-fp16)" --raw
 run qwen3.gguf dense "the op runtime keeps the KV cache in FP16 (--kv-fp16)" --raw
 run cut-040.gguf dense "the op runtime keeps the KV cache in FP16 (--kv-fp16)"
@@ -61,6 +62,7 @@ run qwen35.gguf hybrid "an option the op runtime does not take" --kv-fp16 -n 0
 pre=1
 for o in --chat "--temp 0" --serve-abi "--top-k 40 --seed 7" "--ple-gguf -m"; do
 	run qwen35.gguf hybrid "an option the op runtime does not take" --kv-fp16 $o
+	run qwen4exp.gguf hybrid "an option the op runtime does not take" $o --kv-fp16
 	run qwen35moe.gguf hybrid "an option the op runtime does not take" $o --kv-fp16
 	run qwen3moe.gguf multi "an option the op runtime does not take" --kv-fp16 $o
 	run qwen3.gguf dense "an option the op runtime does not take" $o --kv-fp16

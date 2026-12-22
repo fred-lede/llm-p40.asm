@@ -304,6 +304,9 @@ chat_loop:
     add rdi,[conv_bytes]
     imul rdi,[nlinear]
     add rdi,r12
+%ifndef SASS_SM120
+    add rdi,[q4_idx_state_bytes]
+%endif
     call sys_print_u64
     cmp byte [mtp_ready],0
     je .stats_nl

@@ -7,6 +7,25 @@
 %endif
 %endif
 section .rodata
+%ifdef QWEN4_GSQ
+align 16
+iq_tables: incbin "iq.bin"
+iq_bytes equ $-iq_tables
+%ifdef GSQ_MMQ
+%if iq_bytes != 37504
+%error "MMQ codebook layout mismatch"
+%endif
+%elif iq_bytes != 33920
+%error "IQ codebook layout mismatch"
+%endif
+section .bss
+alignb 8
+iq_va: resq 1
+gsq_emb_host: resq 1
+gsq_emb_wc: resq 1
+gsq_trunk_end: resq 1
+section .rodata
+%endif
 bad_gpu: db 'GPU selection, initialization or VRAM allocation failed',10,0
 bad_seq_head: db 'VRAM allocation failed: the attention cache for --max-seq ',0
 bad_seq_mid: db ' does not fit in free GPU memory. Try --max-seq ',0
@@ -18,6 +37,7 @@ dec_pool: resq 1
 sequence: resq 1
 pending: resq 1
 dec_long: resb 1
+dec_sparse: resb 1
 dec_ready: resb 1
 dec_linked: resb 1
 dec_inv_all: resb 1
@@ -25,7 +45,7 @@ alignb 8
 dec_fwd_cnt: resq 1
 dec_tot_cnt: resq 1
 alignb 64
-qmd_host: resb 4096*1024
+qmd_host: resb 8192*1024
 program: resq 1
 stage: resq 1
 weights: resq 1
@@ -60,13 +80,13 @@ device_init:
     mov esi,1|2|8
     call alloc_checked
     mov [ctrl],rax
-    mov edi,4<<20
+    mov edi,8<<20
     mov esi,2|8|16                   ; BAR-mapped VRAM for dynamic/prefill QMDs
     call alloc_checked
     mov [qmd_pool],rax
 %ifdef SASS_SM120
     mov rdi,rax
-    mov esi,4<<20
+    mov esi,8<<20
     call qmd5_shadow_alloc
 %endif
     mov edi,2<<20
@@ -80,6 +100,9 @@ device_init:
 %endif
     mov edi,sass_end
     sub edi,sass_begin
+%ifdef QWEN4_GSQ
+    add edi,iq_bytes
+%endif
     add edi,4096
     mov esi,2|16
     call alloc_checked
@@ -89,11 +112,44 @@ device_init:
     mov ecx,sass_end
     sub ecx,esi
     rep movsb
+%ifdef QWEN4_GSQ
+    mov [iq_va],rdi
+    mov esi,iq_tables
+    mov ecx,iq_bytes
+    rep movsb
+%endif
     sfence
     mov edi,16<<20
     mov esi,2|16                     ; 16 MiB BAR window, then VRAM-to-VRAM DMA
     call alloc_checked
     mov [stage],rax
+%ifdef QWEN4_GSQ
+    call gsq_upload_plan
+    cmp qword [gsq_emb_host],0
+    je .whole
+    ; Only the four output tensors precede the token table. Bias the
+    ; device base so every trunk descriptor (including slices) keeps
+    ; its original GGUF offset. Copy the two live ranges, not the gap.
+    mov rax,[embed]
+    mov rdi,[gsq_trunk_end]
+    sub rdi,[rax+tensor.bytes]
+    xor esi,esi
+    call alloc_checked
+    mov r12,rax
+    mov rcx,[embed]
+    sub rax,[rcx+tensor.bytes]
+    mov [weights],rax
+    mov r13,[data_base]
+    mov r14,[rcx+tensor.offset]
+    call .copy
+    mov rcx,[embed]
+    add r13,[rcx+tensor.bytes]
+    mov r14,[gsq_trunk_end]
+    sub r14,[rcx+tensor.offset]
+    sub r14,[rcx+tensor.bytes]
+    jmp .last
+.whole:
+%endif
     mov rdi,[data_bytes]
     xor esi,esi
     call alloc_checked
@@ -101,6 +157,10 @@ device_init:
     mov r12,rax
     mov r13,[data_base]
     mov r14,[data_bytes]
+.last:
+    call .copy
+    jmp .ready
+.copy:
 .upload:
     mov r15d,16<<20
     cmp r14,r15
@@ -117,6 +177,8 @@ device_init:
     add r13,r15
     sub r14,r15
     jnz .upload
+    ret
+.ready:
     mov dword [grid_y],1
     mov dword [grid_z],1
     mov dword [k_block_x],32
@@ -127,6 +189,91 @@ device_init:
     mov byte [dec_ready],0
     mov byte [dec_linked],0
     ret
+%ifdef QWEN4_GSQ
+; The regular descriptors are also used by CPU probes. Leave them alone
+; for unpaired shards and layouts other than output | BF16 embed | trunk.
+gsq_upload_plan:
+    cmp byte [gsq_iq],0
+    je .done
+    cmp qword [ple_table_base],0
+    je .done
+    cmp qword [nlayer],40
+    jne .done
+    cmp qword [dim],2048
+    jne .done
+    cmp byte [mtp_disabled],0
+    je .done
+    mov r8,[embed]
+    cmp dword [r8+tensor.type],30
+    jne .done
+    cmp qword [r8+tensor.row],4096
+    jne .done
+    mov r9,[r8+tensor.offset]
+    test r9,63
+    jnz .done
+    mov r10,[r8+tensor.bytes]
+    add r10,r9
+    mov r11,r10
+    mov rcx,[tensor_count]
+    lea rdi,[tensor_index]
+.scan:
+    cmp rdi,r8
+    je .next
+    mov rax,[rdi+tensor.offset]
+    mov rdx,[rdi+tensor.bytes]
+    add rdx,rax
+    cmp rdi,[lm_head]
+    je .prefix
+    cmp rdi,[out_hc_norm]
+    je .prefix
+    cmp rdi,[out_hc_down]
+    je .prefix
+    cmp rdi,[out_hc_up]
+    je .prefix
+    cmp rax,r10
+    jb .done
+    mov rsi,[rdi+tensor.name]
+    cmp qword [rsi],7
+    jb .live
+    cmp dword [rsi+8],'blk.'
+    jne .live
+    cmp word [rsi+12],'40'
+    jne .live
+    cmp byte [rsi+14],'.'
+    jne .live
+    cmp dword [rdi+tensor.type],8   ; prepare_imma_weights still scans Q8
+    jne .next
+.live:
+    cmp rdx,r11
+    cmova r11,rdx
+    jmp .next
+.prefix:
+    cmp rdx,r9
+    ja .done
+.next:
+    add rdi,tensor_size
+    dec rcx
+    jnz .scan
+    cmp r11,r10
+    jbe .done
+    cmp r8,[lm_head]               ; no tied output
+    je .done
+    mov [gsq_trunk_end],r11
+    add r9,[data_base]
+    mov [gsq_emb_host],r9
+    mov rdx,[r8+tensor.bytes]
+    %macro BIAS_HEAD 1
+        mov rax,[%1]
+        add [rax+tensor.offset],rdx
+    %endmacro
+    BIAS_HEAD lm_head
+    BIAS_HEAD out_hc_norm
+    BIAS_HEAD out_hc_down
+    BIAS_HEAD out_hc_up
+    %unmacro BIAS_HEAD 1
+.done:
+    ret
+%endif
 ; Copy to a CPU-visible GPU mapping. Non-temporal stores coalesce the
 ; write-combined PCIe transactions for both weights and QMDs.
 stream_to_gpu:
@@ -260,7 +407,7 @@ launch:
 launch_ex:
 %ifdef PROFILE_QMD
     mov rax,[pending]
-    cmp eax,4096
+    cmp eax,8192
     jae bad_shape
     mov edx,edi
     or edx,[profile_group]
@@ -272,7 +419,7 @@ launch_ex:
     mov rsi,[program]
     add rsi,rdi
     mov ebx,[pending]
-    cmp ebx,4096
+    cmp ebx,8192
     jae bad_shape
     shl ebx,10
     add rbx,qmd_host
@@ -483,7 +630,20 @@ run_decode_pool:
     cmp qword [position],DECODE_LONG_POSITION
     setae al
     cmp al,[dec_long]
+    jne .rebuild_dec
+%ifndef SASS_SM120
+    xor eax,eax
+    cmp byte [q4_has_indexer],0
+    je .chk_dec_sparse
+    cmp qword [position],2051
+    setae al
+.chk_dec_sparse:
+    cmp al,[dec_sparse]
     je .geometry_ready
+%else
+    jmp .geometry_ready
+%endif
+.rebuild_dec:
     call build_decode_graph
 .geometry_ready:
     inc qword [sequence]
@@ -530,46 +690,12 @@ run_decode_pool:
     mov [rbx+104],rax
 %ifdef Q4_MIXED
     cmp byte [pair_hold],0
-    je .check_pair
-    mov rax,[dec_pool]
-    mov [pair_root],rax
-    mov [pair_tail],rbx
-    pop r12
-    pop rbx
-    ret
-.check_pair:
-    mov rdi,[pair_root]
-    test rdi,rdi
-    jz .solo
-%ifdef Q4_BATCH_HEAD
-    cmp qword [batch_head_pool],0
-    je .chain
-    call submit_batch_head
-    jmp .paired
-.chain:
-%endif
-    mov rbx,[pair_tail]
-    mov dword [rbx+100],0
-    mov rax,[dec_pool]
-    shr rax,8
-    mov [rbx+QMD_DEP0_PTR_OFF],eax
-    or dword [rbx+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
-    sfence
-    mov byte [dec_inv_all],1
-    call submit_decode_and_wait
-    and dword [rbx+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
-    mov dword [rbx+44],QMD_DW11_SYSMEMBAR
-    mov rax,[ctrl]
-    add rax,0x2000
-    shr rax,32
-    or eax,QMD_REL0_FLAGS_64B
-    mov [rbx+100],eax
-%ifdef Q4_BATCH_HEAD
-.paired:
-%endif
-    mov qword [pair_root],0
-    mov byte [dec_inv_all],1
-    sfence
+    jne .queue
+    cmp dword [slot_queued],0
+    je .solo
+.queue:
+    mov rdi,rbx
+    call slot_queue_decode
     pop r12
     pop rbx
     ret
@@ -732,7 +858,7 @@ submit_decode_and_wait:
 %ifdef PROFILE_QMD
 section .bss
 profile_group: resd 1
-profile_ids: resd 4096
+profile_ids: resd 8192
 profile_count: resq 1
 section .text
 ; REL0 format 4 writes a 32-bit payload and the 64-bit GPU end timestamp.

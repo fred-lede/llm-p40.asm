@@ -446,9 +446,9 @@ build_tables:
     mov r9d,UC_BITS
 %ifdef QWEN35_ENGINE
     call map_pages
-    mov rdi,0x400000           ; Map 32 MiB Qwen3.5 bare-metal engine arena at fixed 0x400000
+    mov rdi,0x400000           ; Engine linked at fixed VA, including its zero-filled BSS
     mov rsi,[q35_arena_pa]
-    mov r8d,8192
+    mov r8d,Q35_ARENA_PAGES
     xor r9d,r9d
     call map_pages
     ; A PLE shard loaded in pieces (q35_alloc_ple) is mapped back to back at
@@ -517,9 +517,9 @@ frame_alloc:
 %ifdef QWEN35_ENGINE
     cmp rax,0x400000
     jb .q35_ok
-    cmp rax,0x2400000
+    cmp rax,Q35_ARENA_END
     jae .q35_ok
-    mov rax,0x2400000
+    mov rax,Q35_ARENA_END
     cmp rax,[alloc_limit]
     jae .q35_skip_desc
     mov [alloc_next],rax

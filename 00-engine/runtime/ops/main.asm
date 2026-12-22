@@ -138,6 +138,7 @@ t_hybrid:       db "/../../../kernels/sm86/qwen35-moe/build/", 0
 t_multi:        db "/../../../kernels/sm86/multi-arch/build/", 0
 a_qwen35:       db "qwen35", 0
 a_qwen35moe:    db "qwen35moe", 0
+a_qwen4exp:     db "qwen4exp", 0
 a_qwen3moe:     db "qwen3moe", 0
 proc_exe:       db "/proc/self/exe", 0
 
@@ -616,6 +617,11 @@ run_engine:
     jnz .hybrid
     mov rdi,r15
     lea rsi,[rel a_qwen35moe]
+    call str_eq
+    test eax,eax
+    jnz .hybrid
+    mov rdi,r15
+    lea rsi,[rel a_qwen4exp]
     call str_eq
     test eax,eax
     jnz .hybrid

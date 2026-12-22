@@ -33,6 +33,16 @@ DECLARE_TYPES k_gemv
 DECLARE_TYPES k_embed
 DECLARE_TYPES k_moe_expert_gate_up_swiglu
 DECLARE_TYPES k_moe_expert_down_accum
+extern k_idx_store_and_pool_b1,k_idx_store_raw_f16,k_idx_pool_norm_rope,k_idx_q_norm_rope
+extern k_idx_score_vec,k_idx_score_tile,k_idx_topk_512,k_idx_topk_512_bitonic,k_idx_group_union
+%ifdef GSQ_MMQ
+%macro DECLARE_IQ 1
+extern %1 %+ _iq2xxs,%1 %+ _iq2xs,%1 %+ _iq3xxs,%1 %+ _iq3s,%1 %+ _iq2s,%1 %+ _iq1m
+%endmacro
+DECLARE_IQ k_moe_expert_gate_up_swiglu
+DECLARE_IQ k_moe_expert_down_accum
+extern k_gsq_dense
+%endif
 extern k_argmax_tiles,k_argmax_token,k_l2_128,k_norm,k_add,k_swiglu,k_attn_gate,k_shared_gate,k_conv4,k_delta128
 extern k_moe_router_topk_sm86,k_rope,k_attn128,k_attn256
 extern k_embed_q8_fast,k_gemv_q8_1w,k_gemv_q8_4w,k_gemv_q8_swiglu_1w,k_gemv_q8_swiglu_4w
@@ -200,10 +210,28 @@ bm_qwen35_entry:
     jz .bm_no_ple
     call gg_parse_ple_mem
 .bm_no_ple:
+%ifdef GSQ_MMQ
+    cmp byte [gsq_iq],1
+    jne bad_shape
+    cmp qword [ple_table_base],0
+    je fail_gguf
+%ifdef MTP_K
+    mov byte [gsq_mtp],1
+    mov dword [temperature],0           ; graph_init validates greedy MTP
+%endif
+%endif
 
     lea rdi,[k_bm_init]
     call sys_write_str
     call graph_init
+%ifdef GSQ_MMQ
+%ifdef MTP_K
+    cmp byte [q4_has_indexer],1
+    jne bad_shape
+    cmp byte [mtp_ready],1
+    jne bad_shape
+%endif
+%endif
     call bm_extract_gguf_meta
 
     ; Auto-size max_seq (64K -> 32K -> 16K -> 8K -> 4K -> 2K) to exact free VRAM!
@@ -235,7 +263,11 @@ bm_qwen35_entry:
     add rax,rdx
     shl rax,2
     imul rax,[kvwidth]                  ; rax = bytes_per_tok (20-22 KiB on 35B!)
+%ifdef GSQ_MMQ
+    mov ecx,8192                        ; leave room for QSA caches and MTP snapshots
+%else
     mov rcx,65536
+%endif
 .ctx_try:
     mov rdx,rax
     imul rdx,rcx

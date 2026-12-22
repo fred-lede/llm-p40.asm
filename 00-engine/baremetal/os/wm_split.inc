@@ -894,6 +894,11 @@ wm_draw_chat_mode_chip:
     push r14
     lea rdi,[wm_str_buf]
     lea r14,[rdi+44]
+    mov byte [rdi],' '
+    inc rdi
+    mov rax,[q35_hud_metrics+HM_CTX_MAX]
+    shr rax,10
+    call http_buf_u64
     lea rsi,[k_wm_chip_pre]
     call http_buf_puts
     lea rsi,[k_wm_off]

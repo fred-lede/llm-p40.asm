@@ -61,6 +61,7 @@ def main():
     w("qwen3.gguf", good, "dense")
     w("qwen35.gguf", gguf([ARCH(b"qwen35")]), "hybrid")
     w("qwen35moe.gguf", gguf([ARCH(b"qwen35moe")]), "hybrid")
+    w("qwen4exp.gguf", gguf([ARCH(b"qwen4exp")]), "hybrid")
     w("qwen3moe.gguf", gguf([ARCH(b"qwen3moe")]), "multi")
 
     # Malformed: the probe says no, the dense engine (the default) runs

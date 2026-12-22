@@ -332,6 +332,16 @@ global k_gemm_kq4g_imma_64x128, k_gemm_kq5g_imma_64x128, k_gemm_kq6g_imma_64x128
     S_IADD3_I           R106, R106, KQ_SCOFF, RZ, CTRL_ALU(4)
     S_BRA               %%sx_done, PRED_PT, CTRL_ALU(5)
 %%sx:
+%ifdef GSQ_MMQ
+    S_MOV_C0            R102, 0x178, CTRL_ALU(1)            ; imma_sc (FP32 D4)
+    S_MOV_C0            R103, 0x17c, CTRL_ALU(1)
+    S_IADD3_I           R11, R0, -KQ_P3BASE, RZ, CTRL_ALU(6)
+    S_IMAD_I            R12, R63, 128, R11, CTRL_ALU(1)     ; token
+    S_SHF_R_U32_I       R13, R4, 5, CTRL_ALU(6)             ; K / 32
+    S_IMAD_R            R12, R12, R13, RZ, CTRL_ALU(6)      ; token * (K/32)
+    S_IMAD_I            R12, R59, 2, R12, CTRL_ALU(6)       ; + 2 * k0
+    S_IMAD_WIDE_U32_I   R102, R12, 4, R102, CTRL_ALU(2)
+%else
     S_MOV_C0            R102, 0x198, CTRL_ALU(1)            ; XS
     S_MOV_C0            R103, 0x19c, CTRL_ALU(1)
     S_IADD3_I           R11, R0, -KQ_P3BASE, RZ, CTRL_ALU(6)
@@ -339,6 +349,7 @@ global k_gemm_kq4g_imma_64x128, k_gemm_kq5g_imma_64x128, k_gemm_kq6g_imma_64x128
     S_SHL_I             R13, R58, 7, CTRL_ALU(6)            ; T
     S_IMAD_R            R12, R59, R13, R12, CTRL_ALU(6)     ; k0 T + token
     S_IMAD_WIDE_U32_I   R102, R12, 16, R102, CTRL_ALU(2)
+%endif
     S_SHL_I             R106, R11, 2, CTRL_ALU(6)
     S_IADD3_I           R106, R106, KQ6_SXOFF, RZ, CTRL_ALU(4)
 %%sx_done:
@@ -430,7 +441,13 @@ global k_gemm_kq4g_imma_64x128, k_gemm_kq5g_imma_64x128, k_gemm_kq6g_imma_64x128
 %endmacro
 
 %macro KQ6G_ADVANCE 0
+%ifdef GSQ_MMQ
+    S_IMAD_WIDE_U32_I   R98,  R115, 64, R98,  CTRL_WAIT(32, 1)
+    S_IMAD_WIDE_U32_I   R100, R115, 64, R100, CTRL_ALU(1)
+    S_IMAD_WIDE_U32_I   R102, R115, 8,  R102, CTRL_ALU(1), PRED_P3   ; imma_sc: +2 floats
+%else
     KQ6_ADVANCE                                             ; B +64 B, P3 XS +T*16 (A, scales from s)
+%endif
 %endmacro
 
 %macro KQ6G_FLIP 0

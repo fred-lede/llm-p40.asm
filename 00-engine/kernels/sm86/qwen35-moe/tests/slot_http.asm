@@ -6,11 +6,14 @@ default rel
 %define Q4_HTTP
 %define TEXT_CAP 262144
 %define CHUNK 512
+extern sys_write_all, str_eq, parse_u64
+%include "../dense/nvrm_consts.inc"
 %include "engine_abi.inc"
 %include "engine_abi_io.inc"
 %include "host_slots.inc"
 
 section .data
+wide_opt: db '--wide-context',0
 is_qwen4: db 1
 max_seq: dq 4096
 gen_count: dq 16
@@ -18,6 +21,7 @@ prefill_limit: dq CHUNK
 tok_end: dd -1
 ctrl: dq peer
 state_va: dq local_state
+dec_pool: dq pools
 delay: dq 0,2000000
 section .bss
 local_state: resb 16
@@ -28,7 +32,9 @@ rope_va: resq 1
 s_ple_emb: resq 1
 s_ple_hist: resq 1
 ple_prev: resq 1
-dec_pool: resq 1
+dec_inv_all: resb 1
+alignb 256
+pools: resb SLOT_MAX*256
 dec_long: resb 3
 dec_fwd_cnt: resq 2
 temperature: resd 1
@@ -47,17 +53,59 @@ _start:
     sete al
     inc al
     mov [slots_on],al
+    lea rbx,[rsp+24]
+.option:
+    mov rdi,[rbx]
+    test rdi,rdi
+    jz .start
+    mov esi,wide_opt
+    call str_eq
+    test eax,eax
+    jz .trace
     ; Exercise the ID copy bound independently of graph_init's max_seq cap.
-    cmp al,1
-    jne .normal
     mov qword [max_seq],131072
-.normal:
+    jmp .next
+.trace:
+    mov rdi,[rbx]
+    mov esi,slot_trace_opt
+    call str_eq
+    test eax,eax
+    jz .count
+    mov byte [slot_trace],1
+.next:
+    add rbx,8
+    jmp .option
+.count:
+    mov rdi,[rbx]
+    mov esi,slot_count_opt
+    call str_eq
+    test eax,eax
+    jz .next
+    add rbx,8
+    mov rdi,[rbx]
+    test rdi,rdi
+    jz usage_error
+    call parse_u64
+    call slot_set_count
+    jmp .next
+.start:
+    call slot_check_options
+    call build_decode_graph
     jmp slot_loop
 
 alloc_checked:
+    mov eax,[slot_current]
+    shl eax,8
+    add eax,pools
+    ret
 allocate_history:
-build_decode_graph:
 prefill_ids:
+    ret
+build_decode_graph:
+    mov rdi,[dec_pool]
+    mov rax,[state_va]
+    mov [rdi],rax
+    mov dword [rdi+100],QMD_REL0_FLAGS_64B
     ret
 clear_state:
     mov qword [position],0
@@ -77,13 +125,45 @@ build_turn:
     mov [text_ids],eax
     ret
 forward:
-    add [position],rdx
+%ifdef TRACE_CHUNKS
+    push rsi
+    push rdx
+    mov eax,1
+    mov edi,2
+    mov rsi,rsp
+    mov edx,4
+    syscall
+    pop rdx
+    pop rsi
+%endif
+    cmp qword [position],0
+    jne .advance
     mov eax,[rsi]
+    mov [ple_prev],eax
+.advance:
+    add [position],rdx
+    mov eax,[ple_prev]
     mov rdi,[state_va]
     mov [rdi+12],eax
     ret
 decode_step_and_head:
     inc qword [position]
+    mov rax,[state_va]
+    mov [rax],edi
+    mov dword [rax+12],-1
+    mov rdi,[dec_pool]
+    cmp dword [rdi+100],QMD_REL0_FLAGS_64B
+    jne fail_gpu
+    test dword [rdi+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
+    jnz fail_gpu
+    cmp byte [pair_hold],0
+    jne slot_queue_decode
+    cmp dword [slot_queued],0
+    je .solo
+    call slot_queue_decode
+    jmp greedy_head
+.solo:
+    call submit_decode_and_wait
 greedy_head:
     mov eax,35
     mov edi,delay
@@ -91,6 +171,28 @@ greedy_head:
     syscall
     mov rax,[state_va]
     mov eax,[rax+12]
+    ret
+
+; One QMD per slot. Only a reachable node writes its winner.
+submit_decode_and_wait:
+    mov ecx,SLOT_MAX
+.node:
+    mov rax,[rdi]
+    mov edx,[rax]
+    mov [rax+12],edx
+    cmp dword [rdi+100],0
+    jne .fence
+    mov eax,[rdi+QMD_DEP0_CTRL_OFF]
+    and eax,QMD_DEP0_MASK
+    cmp eax,QMD_DEP0_LINK
+    jne fail_gpu
+    mov edi,[rdi+QMD_DEP0_PTR_OFF]
+    shl rdi,8
+    loop .node
+    jmp fail_gpu
+.fence:
+    cmp rdi,[dec_pool]
+    jne fail_gpu
     ret
 decode_token_piece:
     mov [piece],dil

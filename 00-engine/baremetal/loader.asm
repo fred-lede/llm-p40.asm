@@ -5,6 +5,8 @@
 %define HIGH_TEST 0x0000123400000000
 %define HIGH_FB 0x0000222200000000
 %define Q35_PLE_VA 0x0000333300000000   ; PLE table loaded in pieces is mapped here, contiguous
+%define Q35_ARENA_PAGES (40 * 256)      ; 40 MiB including BSS, see qwen35/bm_qwen35.ld
+%define Q35_ARENA_END (0x400000 + Q35_ARENA_PAGES * 4096)
 
 ; rax = firmware function, remaining arguments in SysV order.
 efi_call:

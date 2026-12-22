@@ -41,16 +41,16 @@ dense-long    512 k_rmsnorm_q8_1
 dense-long    144 k_rmsnorm_quant_q8_batch
 dense-long     72 k_swiglu_quant_q8_batch
 dense-long    252 k_swiglu_vec
-qwen35-short launches 2255 submits 10 digest ea0e90708071ff8f
+qwen35-short launches 2255 submits 10 digest e07b737e53157fe0
 qwen35-short      8 k_argmax_fast_p1
 qwen35-short      8 k_argmax_fast_p2
 qwen35-short     48 k_attn_gate_256_half
-qwen35-short      6 k_attn_gate_256_prefill_half
 qwen35-short    162 k_conv4_l2_fused
 qwen35-short    144 k_delta128_fast
 qwen35-short     18 k_delta128_prefill
 qwen35-short     18 k_delta_gates_precompute
 qwen35-short      9 k_embed_q8_fast
+qwen35-short      6 k_flash256_qsa
 qwen35-short    150 k_gemm_q8_0_hmma_sm86
 qwen35-short      8 k_gemv_q8_1w
 qwen35-short    384 k_gemv_q8_dp4a
@@ -62,17 +62,16 @@ qwen35-short    192 k_quant_q8_1_vec
 qwen35-short     48 k_rmsnorm_256
 qwen35-short    162 k_rmsnorm_swiglu_heads
 qwen35-short     24 k_swiglu
-qwen35-long launches 2790 submits 11 digest dd125e02bc79382d
+qwen35-long launches 2790 submits 11 digest 744ed3c0113769ee
 qwen35-long      8 k_argmax_fast_p1
 qwen35-long      8 k_argmax_fast_p2
 qwen35-long     48 k_attn_gate_256_half
-qwen35-long      6 k_attn_gate_256_prefill_half
 qwen35-long    180 k_conv4_l2_fused
 qwen35-long    144 k_delta128_fast
 qwen35-long     36 k_delta128_prefill
 qwen35-long     36 k_delta_gates_precompute
 qwen35-long     10 k_embed_q8_fast
-qwen35-long      6 k_flash256_half
+qwen35-long     12 k_flash256_qsa
 qwen35-long     60 k_gemm_imma_16x16_sk4_q8_0
 qwen35-long    210 k_gemm_imma_64x128_q8_0
 qwen35-long     30 k_gemm_imma_q8_0

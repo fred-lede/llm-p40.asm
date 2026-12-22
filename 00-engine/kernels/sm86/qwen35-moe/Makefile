@@ -3,8 +3,32 @@ SHARED := ../../../../shared
 BUILD := build
 # make SASS_DEFINES=-DSASS_SM120 builds for the RTX 5090 (see ../../../PORTING_SM120.md).
 ASM := nasm $(ASMFLAGS) $(SASS_DEFINES) -Werror -f elf64 -I./ -I$(BUILD)/ -I../../../runtime/http-server/ -I$(BASE)/ -I$(SHARED)/
+ifneq ($(filter -DGSQ_MMQ,$(SASS_DEFINES)),)
+ifeq ($(GGML_COMMON),)
+$(error GSQ_MMQ requires GGML_COMMON)
+endif
+ifneq ($(filter -DSASS_SM120,$(SASS_DEFINES)),)
+$(error GSQ_MMQ is SM86 only)
+endif
+endif
+ifneq ($(GGML_COMMON),)
+ASM += -DQWEN4_GSQ
+$(BUILD)/main.o: $(BUILD)/iq.bin
+$(BUILD)/iq.bin: tests/iq_tables.py $(GGML_COMMON) $(BUILD)/sass.flags | $(BUILD)
+	python3 -B $< "$(GGML_COMMON)" $@ $(if $(findstring -DGSQ_MMQ,$(SASS_DEFINES)),--xs)
+endif
+.DEFAULT_GOAL := all
+$(BUILD)/kernels.o: kernels_iq.inc kernels_gsq_k.inc kernels_gsq_stream.inc kernels_gsq_wy.inc kernels_gsq_mmq.inc kernels_gsq_verify.inc
 DISASM ?= nvdisasm
 OBJS := $(addprefix $(BUILD)/,main.o kernels.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
+$(BUILD)/gsq_probe.o $(BUILD)/gsq_panel.o: $(BUILD)/%.o: tests/%.asm $(BUILD)/main.o
+	$(ASM) -o $@ $<
+$(BUILD)/gsq_group_probe.o: tests/gsq_probe.asm tests/gsq_group.inc $(BUILD)/main.o
+	$(ASM) -DGSQ_GROUP_TEST -o $@ $<
+$(BUILD)/gsq_layout_probe.o: tests/gsq_probe.asm $(BUILD)/main.o
+	$(ASM) -DGSQ_TEST_LAYOUTS -o $@ $<
+$(BUILD)/gsq_probe $(BUILD)/gsq_panel $(BUILD)/gsq_group_probe $(BUILD)/gsq_layout_probe: $(BUILD)/%: $(BUILD)/%.o $(filter-out $(BUILD)/main.o,$(OBJS))
+	ld -static -nostdlib -z noexecstack -o $@ $^
 .PHONY: all verify clean FORCE
 all: $(BUILD)/qwen35
 clean:
@@ -13,7 +37,7 @@ $(BUILD):
 	mkdir -p $@
 # Rebuild the objects that depend on SASS_DEFINES (e.g. -DSASS_SM120) when it changes.
 $(BUILD)/sass.flags: FORCE | $(BUILD)
-	@echo '$(SASS_DEFINES)' | cmp -s - $@ || echo '$(SASS_DEFINES)' > $@
+	@echo '$(SASS_DEFINES) $(GGML_COMMON)' | cmp -s - $@ || echo '$(SASS_DEFINES) $(GGML_COMMON)' > $@
 $(BUILD)/main.o: main.asm $(BUILD)/sass.flags $(wildcard *.inc) gguf_qwen35.asm $(wildcard host_*.asm) | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/q8_imma.inc: base_kernels/kernels_prefill_sm86.asm Makefile | $(BUILD)
@@ -26,7 +50,7 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 # The dense pack's K-quant IMMA prefill GEMM core and its GGUF-block loaders.
 $(BUILD)/kq_imma.inc: $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc Makefile | $(BUILD)
 	cat $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc | awk '{ if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' > $@
-$(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm q4_down_setup.inc q4_down_pair.inc kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
+$(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm q4_down_setup.inc q4_down_pair.inc down_window.inc kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
 	$(ASM) -o $@ $<
@@ -63,6 +87,7 @@ ifeq (,$(shell grep -l 'k_gemm_q6_k_q8_1_b2' base_kernels/kernels_q4k_dp4a_sm86.
 $(error Q4_BATCH_HEAD needs the two-row Q6_K kernel; omit it for chained decode)
 endif
 endif
+SLOT_OBJS := $(BUILD)/slot-scheduler.o $(BUILD)/syscalls.o
 .PHONY: test-slot-prompt
 test-slot-prompt:
 	$(MAKE) BUILD=$(BUILD)/turn SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP" $(BUILD)/turn/slot-prompt $(BUILD)/turn/qwen35-trace
@@ -77,20 +102,24 @@ $(BUILD)/slot-prompt: tests/slot_prompt.asm $(BUILD)/qwen35
 test-slot-replay: test-slots
 	nasm -Werror -f elf64 -DTRACE_TURNS -I../../../runtime/http-server/ -o $(BUILD)/slot-base.o tests/slot_http.asm
 	nasm -Werror -f elf64 -DTRACE_TURNS -DSERVE_REPLAY -I../../../runtime/http-server/ -o $(BUILD)/slot-replay.o tests/slot_http.asm
-	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-base $(BUILD)/slot-base.o $(BUILD)/slot-scheduler.o
-	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-replay $(BUILD)/slot-replay.o $(BUILD)/slot-scheduler.o
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-base $(BUILD)/slot-base.o $(SLOT_OBJS)
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-replay $(BUILD)/slot-replay.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_replay.py $(BUILD)/slot-base $(BUILD)/slot-replay
 
 .PHONY: test-slots
-test-slots: | $(BUILD)
+test-slots: $(BUILD)/syscalls.o | $(BUILD)
 	cd ../../../runtime/scheduler && nasm -Werror -f elf64 -o $(abspath $(BUILD))/slot-scheduler.o scheduler.asm
 	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-fixture.o tests/slot_http.asm
-	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-fixture $(BUILD)/slot-fixture.o $(BUILD)/slot-scheduler.o
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-fixture $(BUILD)/slot-fixture.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_stream.py $(BUILD)/slot-fixture
 	python3 -B tests/test_slot_errors.py $(BUILD)/slot-fixture
+	python3 -B tests/test_multi_slots.py $(BUILD)/slot-fixture
+	nasm -Werror -f elf64 -DQ4_BUDGET -DTRACE_CHUNKS -I../../../runtime/http-server/ -o $(BUILD)/slot-budget.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-budget $(BUILD)/slot-budget.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_budget.py $(BUILD)/slot-budget
 ifneq (,$(wildcard kv_cover.inc))
 	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-kv.o tests/test_slot_kv.asm
-	ld -static -nostdlib -z noexecstack -e check_slot_kv -o $(BUILD)/slot-kv $(BUILD)/slot-kv.o $(BUILD)/slot-scheduler.o
+	ld -static -nostdlib -z noexecstack -e check_slot_kv -o $(BUILD)/slot-kv $(BUILD)/slot-kv.o $(SLOT_OBJS)
 	$(BUILD)/slot-kv
 endif
 verify: $(BUILD)/qwen35
@@ -119,10 +148,31 @@ ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
 	$(MAKE) $(BUILD)/kernels.o
 	python3 -B tests/test_stream_k_tail.py $(BUILD)/kernels.o
 	python3 -B tests/check_warp_router.py $(BUILD)/kernels.o
-	$(MAKE) test-ple-rows
-	$(MAKE) test-batch-head
-	$(MAKE) test-q4-down-pair
+	# Each check builds its own variant in a separate directory.
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows
 endif
+
+$(BUILD)/kernels.o: iq4_walk.inc
+ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
+test-emu: test-iq4-walk
+endif
+.PHONY: test-iq4-walk
+test-iq4-walk: test_dir = $(BUILD)/iq4-walk
+test-iq4-walk:
+	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_MOE_WALK" $(test_dir)/qwen35
+	python3 -B tests/test_iq4_walk.py $(test_dir)/kernels.o
+
+.PHONY: test-down-windows test-window-only test-window-pair
+test-window-only: test_dir = $(BUILD)/down-windows
+test-window-pair: joint_dir = $(BUILD)/down-windows-pair
+test-down-windows: test-window-only test-window-pair
+test-window-only:
+	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_DOWN_WINDOWS" $(test_dir)/qwen35
+	python3 -B tests/test_down_windows.py $(test_dir)/kernels.o
+test-window-pair:
+	$(MAKE) BUILD=$(joint_dir) SASS_DEFINES="-DQ4_DOWN_WINDOWS -DQ4_DOWN_PAIR" all
+	python3 -B tests/test_down_windows.py $(joint_dir)/kernels.o
+	python3 -B tests/test_q4_down_pair.py $(joint_dir)
 
 .PHONY: test-gguf-ple
 test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)
@@ -180,10 +230,11 @@ test-pdl: $(BUILD)/libpdl_test.so tests/test_pdl_bake.py
 # GPU checks (need a GPU, so not in CI). Build with the same SASS_DEFINES as the target, e.g.
 #   make SASS_DEFINES=-DSASS_SM120 test-mtp MODEL=qwen4.gguf PLE=qwen4-ple.gguf GPU=0
 # test-mtp checks MTP against --no-mtp on Qwen4 (SM86 or SM120).
+# GSQ is opt-in: test the actual speculative path, not two trunk-only runs.
 GPU ?= 0
 .PHONY: test-mtp test-long-prefill test-max-seq-hint
 test-mtp: $(BUILD)/qwen35
-	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU)
+	python3 tests/test_mtp.py $(BUILD)/qwen35 "$(MODEL)" "$(PLE)" --gpu $(GPU) $(if $(filter -DGSQ_MMQ,$(SASS_DEFINES)),--gsq)
 test-long-prefill: $(BUILD)/qwen35
 	python3 tests/test_long_prefill.py $(BUILD)/qwen35 "$(MODEL)" --gpu $(GPU) $(if $(PLE),--ple-gguf "$(PLE)")
 test-max-seq-hint: $(BUILD)/qwen35

@@ -42,7 +42,7 @@ file's engine runs. It also runs when no program serves the file, when the
 file is not a GGUF the probe can read (a truncated or malformed one: the
 engine reports it), or when the command line has anything else (`--chat`,
 `--serve-abi`, sampling, `--kv-fp32`, `-n 0`, ...): `asm-llm-gpu` (qwen2,
-qwen3, llama and anything else), `qwen35` (qwen35, qwen35moe) or `multi-arch`
+qwen3, llama and anything else), `qwen35` (qwen35, qwen35moe, qwen4exp) or `multi-arch`
 (qwen3moe) by the file's `general.architecture` (`-m` is found wherever it
 is on the command line, also after options the op runtime does not take),
 with the same arguments, from `$LLM_OPS_DENSE`, `$LLM_OPS_HYBRID` or

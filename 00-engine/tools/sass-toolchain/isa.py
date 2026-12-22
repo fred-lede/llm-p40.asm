@@ -146,6 +146,7 @@ for a, a_flag in [("E4M3", 0), ("E5M2", 0x4000)]:
     for b, b_flag in [("E4M3", 0), ("E5M2", 0x8000)]:
         form(f"QMMA.16832.F32.{a}.{b}", 0x027a, 0x2c00 | a_flag | b_flag,
              "{D}, {A}.ROW, {B}.COL, {C}", ada_only=True)
+form("HMMA.16816.F16", 0x023c, 0x0800, "{D}, {A}, {B}, {C}", arches=SM8X)
 form("HMMA.16816.F32", 0x023c, 0x1800, "{D}, {A}, {B}, {C}", arches=SM8X)
 # m16n8k16 int8 and m16n8k4 TF32 (nvdisasm 12.8 -b SM86): A is two registers, B one.
 form("IMMA.16816.S8.S8", 0x0237, 0x405400, "{D}, {A}.ROW, {B}.COL, {C}", arches=SM8X)
@@ -177,6 +178,7 @@ form("VOTE.ANY", 0x806, 0x100, "{D}, {P}, {Q}")
 for name, opcode, hi in [("FADD",0x221,0), ("FMUL",0x220,0x400000)]:
     form(name, opcode, hi, "{D}, {A}, {B}")
     form(name, 0x421 if name == "FADD" else 0x820, hi, "{D}, {A}, {F}")
+form("FMUL.RZ", 0x820, 0x40c000, "{D}, {A}, {F}")
 form("FADD", (1 << 63) | 0x221, 0, "{D}, {A}, -{B}")
 form("FFMA", 0x223, 0, "{D}, {A}, {B}, {C}")
 form("FFMA", 0x223, 0x100, "{D}, -{A}, {B}, {C}")

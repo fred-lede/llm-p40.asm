@@ -8,6 +8,17 @@ Connect to the IPv4 address and port printed by `/net`. Use the boot token in th
 
 Only the local keyboard or serial console can enable remote tools with `/httptools on`. The local `/tools` permission must also be on. `/httptools off` or `/reset` disables remote tools again. The listener uses plaintext HTTP. [Security and disclosure policy](../../SECURITY.md)
 
+### SM86 Qwen4 GSQ-RCO
+
+For the full IQ3_S first split (including block 40) and its BF16 PLE companion,
+build with `make qwen35-efi TARGET=nvidia-ga10x GGML_COMMON=/absolute/path/to/ggml-common.h SASS_DEFINES="-DGSQ_MMQ -DMTP_K=3"`.
+Use the same flags for `iso` or `usb-img` with `GGUF` and `PLE_GGUF`. The bridge
+has no command-line parser: explicitly setting K (1, 2 or 3) requests MTP
+and starts the UI at temperature zero. A nonzero temperature uses regular
+sampling. Omit `-DMTP_K=3` for trunk-only GSQ. This profile caps FP16 KV at
+8192 tokens for QSA and rollback headroom. A successful build does not
+validate token parity or throughput on hardware.
+
 ## Historical M0 firmware tests
 
 M0 boots a hand-built AMD64 PE32+ EFI application, loads the Qwen3 ASML v2 model and the GA10x R610 ELF from the boot volume, exits firmware boot services and accepts commands over COM1. Both the El Torito DVD and GPT USB images passed on Q35/KVM with OVMF, 4 GiB of guest RAM and standard VGA. The guest and native test executable run the same NASM firmware-data and page-table code.

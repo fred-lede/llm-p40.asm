@@ -136,6 +136,12 @@
     dq (%4)
 %endmacro
 
+; S_HMMA_16816_F16 Rd, Ra, Rb, Rc, ctrl [, pred]
+%macro S_HMMA_16816_F16 5-6 PRED_PT
+    dq (0x023c | (((%6) & 15) << 12) | (((%1) & 255) << 16) | (((%2) & 255) << 24) | (((%3) & 255) << 32))
+    dq (0x0000000000000800 | ((%4) & 255) | (%5))
+%endmacro
+
 ; S_LDG_E_U8 Rd, Ra64, imm24, ctrl [, pred]
 %macro S_LDG_E_U8 4-5 PRED_PT
 %ifdef SASS_SM120_L2POL

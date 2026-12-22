@@ -26,6 +26,19 @@ DECLARE_TYPES k_gemv
 DECLARE_TYPES k_embed
 DECLARE_TYPES k_moe_expert_gate_up_swiglu
 DECLARE_TYPES k_moe_expert_down_accum
+%ifdef QWEN4_GSQ
+%ifdef SASS_SM120
+%error "Native GSQ kernels target SM86 only"
+%endif
+%macro DECLARE_IQ 1
+extern %1 %+ _iq2xxs,%1 %+ _iq2xs,%1 %+ _iq3xxs,%1 %+ _iq3s,%1 %+ _iq2s,%1 %+ _iq1m
+%endmacro
+DECLARE_IQ k_moe_expert_gate_up_swiglu
+DECLARE_IQ k_moe_expert_down_accum
+%ifdef GSQ_MMQ
+extern k_gsq_dense
+%endif
+%endif
 extern k_argmax_tiles,k_argmax_token,k_l2_128,k_norm,k_add,k_swiglu,k_attn_gate,k_shared_gate,k_conv4,k_delta128
 extern k_moe_router_topk_sm86,k_rope,k_attn128,k_attn256
 extern k_embed_q8_fast,k_gemv_q8_1w,k_gemv_q8_4w,k_gemv_q8_swiglu_1w,k_gemv_q8_swiglu_4w
@@ -57,6 +70,10 @@ extern k_gemv_q8_dp4a_pair,k_matvec_q6_k_pair,k_gemv_q5k_pair
 extern k_gemv_q8_b4,k_gemv_q5k_b4,k_gemv_q6k_b4,k_gemv_q8_b2,k_gemv_q5k_b2,k_gemv_q6k_b2
 %ifndef NO_DELTA_WY
 extern k_delta_gates_log_precompute,k_delta_chunk_prep,k_delta_chunk_state
+%endif
+%ifndef SASS_SM120
+extern k_idx_store_and_pool_b1,k_idx_store_raw_f16,k_idx_pool_norm_rope,k_idx_q_norm_rope
+extern k_idx_score_vec,k_idx_score_tile,k_idx_topk_512,k_idx_topk_512_bitonic,k_idx_group_union
 %endif
 %ifdef SASS_SM120
 extern k_delta128_prefill_c4,k_delta128_prefill_c2,k_swiglu_batch_f32
@@ -149,9 +166,15 @@ extern k_moe_down_q5k_q8_shared_2w_ef
 %endif
 section .rodata
 usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids FILE] [-n COUNT]',10
+%ifdef GSQ_MMQ
+    db '  [--mtp | --no-mtp] (--mtp: indexed Qwen4 IQ + PLE, greedy FP16 KV)',10
+%endif
     db '  [--raw] [--no-think] [--tokens] [--max-seq N] [--kv-fp16 | --kv-fp32]',10
     db '  [--prefill-chunk N] [--prefill-imma | --prefill-hmma] [--no-kq-gemm]',10
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
+%ifdef Q4_MIXED
+    db '  [--slot-stream [--slots N] [--slot-trace]]',10
+%endif
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
 hmma_opt: db '--prefill-hmma',0
 nokq_opt: db '--no-kq-gemm',0
@@ -167,6 +190,9 @@ m_opt: db '-m',0
 model_opt: db '--model',0
 ple_gguf_opt: db '--ple-gguf',0
 no_mtp_opt: db '--no-mtp',0
+%ifdef GSQ_MMQ
+mtp_opt: db '--mtp',0
+%endif
 serve_abi_opt: db '--serve-abi',0
 gpu_opt: db '--gpu',0
 inspect_opt: db '--inspect',0
@@ -240,9 +266,14 @@ _start:
     OPTION no_mtp_opt,.no_mtp
 %ifdef Q4_MIXED
     OPTION slots_opt,.slots
+    OPTION slot_count_opt,.slot_count
+    OPTION slot_trace_opt,.slot_trace
 %ifdef Q4_HTTP
     OPTION slot_http_opt,.slot_http
 %endif
+%endif
+%ifdef GSQ_MMQ
+    OPTION mtp_opt,.mtp
 %endif
     OPTION serve_abi_opt,.serve_abi
     OPTION gpu_opt,.gpu
@@ -372,6 +403,11 @@ _start:
     call next_option
     mov [ple_path],rdi
     jmp .options
+%ifdef GSQ_MMQ
+.mtp:
+    mov byte [gsq_mtp],1
+    jmp .options
+%endif
 .no_mtp:
     mov byte [mtp_disabled],1
     jmp .options
@@ -383,7 +419,14 @@ _start:
 %endif
 .slots:
     mov byte [slots_on],1
-    mov byte [mtp_disabled],1
+    jmp .no_mtp
+.slot_count:
+    call next_option
+    call number
+    call slot_set_count
+    jmp .options
+.slot_trace:
+    mov byte [slot_trace],1
     jmp .options
 %endif
 .serve_abi:
@@ -401,6 +444,9 @@ _start:
     mov byte [inspect],2
     jmp .options
 .run:
+%ifdef Q4_MIXED
+    call slot_check_options
+%endif
     mov rdi,[model_path]
     test rdi,rdi
     jz usage_error
@@ -428,7 +474,27 @@ _start:
     je detokenize_only
     jmp tokenize_only
 .inference:
+%ifdef QWEN4_GSQ
+    cmp byte [gsq_iq],0
+    je .have_ple
+    cmp qword [ple_table_base],0
+    je fail_gguf
+.have_ple:
+%endif
     call graph_init
+%ifdef GSQ_MMQ
+    cmp byte [gsq_mtp],0
+    je .mtp_ok
+    cmp byte [mtp_ready],1
+    jne bad_shape
+    cmp byte [q4_has_indexer],1
+    jne bad_shape
+    cmp byte [gsq_iq],1
+    jne bad_shape
+    cmp byte [serve_abi_mode],0
+    jne usage_error
+.mtp_ok:
+%endif
     call tokenizer_init
     mov edi,[device]
     cmp edi,-1

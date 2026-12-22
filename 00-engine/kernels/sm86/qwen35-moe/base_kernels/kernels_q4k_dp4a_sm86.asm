@@ -77,6 +77,23 @@ k_quant_q8_1_vec:
     ; d_x (R12) = amax / 127, s_x8 (R13) = sum * 0.125f, inv_d (R20) = (amax>0) ? 127/amax : 0
     S_FMUL_I            R12, R16, F32_INV_127, CTRL_ALU(1)
     S_FMUL_I            R13, R17, F32_EIGHTH,  CTRL_ALU(1)
+%ifdef GSQ_MMQ
+    S_FSETP_R           CMP_GT, P2, R16, RZ, CTRL_YLD(13)
+    XU MUFU_RCP,R20,R12
+    S_FSEL_R            R20, R20, RZ, P2, CTRL_ALU(6)
+    S_FMUL_R            R14, R14, R20, CTRL_ALU(6)
+    GSQ_ROUNDF R14,R18,R19,1
+    ; DS4: independently round d and d*sum(q) before applying the
+    ; correction. The legacy consumer stores the latter divided by 8.
+    TOFLOAT R17,R14
+    REDUCE R17,R18,S_FADD_R
+    S_FMUL_R            R13,R17,R12,CTRL_ALU(6)
+    S_F32_TO_F16_PACK   R21,R13,R12,CTRL_ALU(6)
+    S_F16_TO_F32_H0     R12,R21,CTRL_ALU(1)
+    S_F16_TO_F32_H1     R13,R21,CTRL_ALU(6)
+    S_FMUL_I            R13,R13,F32_EIGHTH,CTRL_ALU(6)
+    S_STG_E_64          R6, 0, R12, CTRL_ALU(1), PRED_P1
+%else
     S_MUFU              MUFU_RCP, R20, R16, CTRL_WR(2, 1)
     S_FSETP_R           CMP_GT, P2, R16, RZ, CTRL_ALU(4)
     S_STG_E_64          R6, 0, R12, CTRL_ALU(1), PRED_P1    ; store {d_x, s_x8}
@@ -87,6 +104,7 @@ k_quant_q8_1_vec:
     S_F2I_S32_RN        R14, R14, CTRL_WR(0, 4)
     S_IMIN_S32_I        R14, R14, 127, CTRL_WAIT(1, 6)
     S_IMAX_S32_I        R14, R14, -127, CTRL_ALU(6)
+%endif
     S_STG_E_U8          R4, 0, R14, CTRL_ALU(6)
     S_EXIT              PRED_PT, CTRL_ALU(5)
     S_END_KERNEL
