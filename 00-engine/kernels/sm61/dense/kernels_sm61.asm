@@ -27,7 +27,6 @@ global k_matvec_q8_0_4w
 global k_argmax_p1
 global k_argmax_p2
 global k_matvec_swiglu_q8_0
-global k_fused_qk_rope_gqa
 
 sass_kernels_start:
 k_embed_dequant:
@@ -44,12 +43,17 @@ k_argmax_p2:
     K_ARGMAX_P2_SASS
 k_matvec_swiglu_q8_0:
     K_MATVEC_SWIGLU_Q8_0_SASS
-k_fused_qk_rope_gqa:
-    K_FUSED_QK_ROPE_GQA_SASS
 k_smoke:
     K_SMOKE_SASS
 
 ; Task 4 (brief Step 2): batched-prefill kernels + stubs, one object pack
 %include "kernels_prefill_sm61.asm"
+
+; Task 4 (brief Step 2): decode-extra kernels (matvec_128, swiglu_128,
+; rmsnorm_matvec*, sample_candidates; fused qk variants land here too)
+%include "kernels_decode_sm61.asm"
+
+; Task 4 (brief Step 3): Q4_K/Q6_K family (18 PTX-derived kernels)
+%include "q4k/kernels_q4k_sm61.asm"
 
 sass_kernels_end:

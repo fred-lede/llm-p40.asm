@@ -1,0 +1,113 @@
+//
+// k_embed_q6_k — SM61 (GP102 / Tesla P40), port of the sm70 Q6_K embed kernel.
+// Dequantizes one GGML_TYPE_Q6_K embedding row (native layout, 210 B /
+// 256-elem superblock) to FP32 out_x[dim]. grid = (dim/256), block = 256, one
+// thread per element. Params (sm70 c[0][0x160+] order -> 0x140+ bank):
+//   emb u64, out u64, state u64 ([+0]=u32 token_id), dim u32, row_stride u32.
+// Per element e: h = e>>7 (within superblock: tid>>7), g = (e>>5)&3, t = e&31;
+// ql @ blk+h*64+(g&1)*32+t, qh @ blk+128+h*32+t, sc8 s8 @ blk+192+(e>>4),
+// d f16 @ blk+208. q6 per §1.2; out = (q6-32) * (sc8*d) — sc*d FIRST,
+// 2 roundings, NO fma (spec §4.0 / §7.4).
+// DEVIATION (documented): sm70 thread-0 vpos mirror (param 0x180) DROPPED.
+//
+.version 7.5
+.target sm_61
+.address_size 64
+
+.visible .entry k_embed_q6_k(
+    .param .u64 p_emb,
+    .param .u64 p_out,
+    .param .u64 p_state,
+    .param .u32 p_dim,
+    .param .u32 p_stride)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<8>;
+    .reg .b16 %h<2>;
+
+    ld.param.u64 %rd0, [p_emb];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u64 %rd2, [p_state];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.u32 %r1,  [p_stride];
+
+    mov.u32  %r2, %tid.x;
+    mov.u32  %r3, %ctaid.x;
+    mul.lo.u32 %r4, %r3, 256;
+    add.u32  %r5, %r4, %r2;              // idx = e
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 exit;
+
+    ld.global.u32 %r6, [%rd2];           // token_id
+    mul.wide.u32 %rd3, %r6, %r1;
+    add.s64  %rd4, %rd0, %rd3;           // row base
+    mul.lo.u32 %r7, %r3, 210;            // ctaid * Q6K_BLOCK_BYTES
+    cvt.u64.u32 %rd5, %r7;
+    add.s64  %rd4, %rd4, %rd5;           // blk base (native)
+
+    // h = tid>>7, g = (tid>>5)&3, t = tid&31
+    shr.u32  %r8,  %r2, 7;               // h
+    shr.u32  %r9,  %r2, 5;
+    and.b32  %r9,  %r9, 3;               // g
+    and.b32  %r10, %r2, 31;              // t
+    and.b32  %r11, %r9, 1;               // g&1 -> ql half select
+    and.b32  %r12, %r9, 2;               // g&2 -> nibble/qh shift select
+    setp.ne.u32 %p1, %r11, 0;            // P1
+    setp.ne.u32 %p2, %r12, 0;            // P2
+
+    // ql byte @ blk + h*64 + (g&1)*32 + t
+    mul.lo.u32 %r13, %r8, 64;
+    shl.b32  %r14, %r11, 5;
+    add.u32  %r13, %r13, %r14;
+    add.u32  %r13, %r13, %r10;
+    cvt.u64.u32 %rd6, %r13;
+    add.s64  %rd7, %rd4, %rd6;
+    ld.global.u8 %r15, [%rd7];           // ql byte
+
+    // qh byte @ blk + 128 + h*32 + t
+    mul.lo.u32 %r16, %r8, 32;
+    add.u32  %r16, %r16, %r10;
+    add.u32  %r16, %r16, 128;
+    cvt.u64.u32 %rd8, %r16;
+    add.s64  %rd9, %rd4, %rd8;
+    ld.global.u8 %r17, [%rd9];           // qh byte
+
+    // sc8 s8 @ blk + 192 + (tid>>4)
+    shr.u32  %r18, %r2, 4;
+    add.u32  %r18, %r18, 192;
+    cvt.u64.u32 %rd6, %r18;
+    add.s64  %rd7, %rd4, %rd6;
+    ld.global.s8 %h0, [%rd7];
+    // d f16 @ blk + 208
+    ld.global.u16 %h1, [%rd4+208];
+    cvt.f32.f16 %f0, %h1;                // d (exact)
+    cvt.rn.f32.s8 %f1, %h0;              // sc8 (exact)
+
+    // q6 = (P2 ? ql>>4 : ql) & 0xf | ((P2 ? qh>>4 : qh) >> (P1 ? 2 : 0) & 3) << 4
+    shr.u32  %r19, %r15, 4;
+    and.b32  %r19, %r19, 0x0f;
+    and.b32  %r20, %r15, 0x0f;
+    selp.b32 %r21, %r19, %r20, %p2;      // low nibble part
+    // qh shift: P2 -> >>4, else P1 -> >>2, else none; then &3
+    shr.u32  %r22, %r17, 4;
+    shr.u32  %r23, %r17, 2;
+    and.b32  %r24, %r17, 3;              // unshifted
+    and.b32  %r22, %r22, 3;
+    and.b32  %r23, %r23, 3;
+    selp.b32 %r25, %r23, %r24, %p1;      // P1 ? qh>>2 : qh
+    selp.b32 %r22, %r22, %r25, %p2;      // P2 ? qh>>4 : (above)
+    shl.b32  %r22, %r22, 4;
+    or.b32   %r21, %r21, %r22;           // q6 (0..63)
+    sub.s32  %r21, %r21, 32;             // q6 - 32
+    cvt.rn.f32.s32 %f2, %r21;            // float(q6-32) exact
+
+    mul.f32  %f3, %f1, %f0;              // sc*d  (rounding 1)
+    mul.f32  %f4, %f2, %f3;              // (q6-32)*(sc*d) (rounding 2)
+
+    mul.wide.u32 %rd6, %r5, 4;
+    add.s64  %rd7, %rd1, %rd6;
+    st.global.f32 [%rd7], %f4;
+    exit;
+}

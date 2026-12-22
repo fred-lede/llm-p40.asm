@@ -1,0 +1,144 @@
+//
+// k_embed_batch_q6_k — SM61, port of sm70 k_embed_batch_q6_k (prefill).
+// Dequantizes prompt_ids[0..B-1] rows of Q6_K embed -> PX[B, dim] f32.
+// grid = (dim/256, B, 1), block = 256.
+// Params (sm70 order): emb u64, out_px u64, prompt_ids u64, dim u32,
+// row_stride u32 ((dim/256)*224), mir_src u64, mir_dst u64.
+// MIR: thread (0,0,0) copies 16 bytes [mir_src+16] -> [mir_dst+16].
+// Per thread idx = ctaid.x*256 + tid (guard idx >= dim exits):
+//   token = prompt_ids[ctaid.y]; out = out_px + (b*dim+idx)*4;
+//   row = emb + token*row_stride; nb = dim>>8;
+//   h = tid>>7, g = (tid>>5)&3, b31 = tid&31, q4 = tid>>4;
+//   P1 = g&1, P2 = (g&2)!=0;
+//   ql u8 @ row + x*192 + h*64 + P1*32 + b31;
+//   qh u8 @ row + x*192 + 128 + h*32 + b31;
+//   sc s8 @ row + nb*192 + x*16 + q4;  d u16 @ row + nb*208 + x*2;
+//   q6 = ((P2 ? ql>>4 : ql) & 0x0f) | ((((P2 ? qh>>4 : qh) >> (P1?2:0)) & 3) << 4);
+//   q6 -= 32;  q_f = magic(q6);  sc_f = magic(sc);  d_f = f32(d);
+//   t = mul(sc_f, d_f);  out = mul(q_f, t).   2 roundings (sm70 FMUL,FMUL).
+//
+.version 7.5
+.target sm_61
+.address_size 64
+
+.visible .entry k_embed_batch_q6_k(
+    .param .u64 p_emb,
+    .param .u64 p_out,
+    .param .u64 p_ids,
+    .param .u32 p_dim,
+    .param .u32 p_stride,
+    .param .u64 p_mirsrc,
+    .param .u64 p_mirdst)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<8>;
+    .reg .b16 %h<4>;
+
+    ld.param.u64 %rd0, [p_emb];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u64 %rd2, [p_ids];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.u32 %r1,  [p_stride];
+    ld.param.u64 %rd3, [p_mirsrc];
+    ld.param.u64 %rd4, [p_mirdst];
+
+    mov.u32  %r5, %tid.x;
+    mov.u32  %r6, %ctaid.x;
+    mov.u32  %r7, %ctaid.y;              // b
+    // MIR copy by thread (0,0,0) only
+    or.b32   %r8, %r5, %r6;
+    or.b32   %r8, %r8, %r7;
+    setp.ne.u32 %p0, %r8, 0;
+    @%p0 bra Lnomir;
+    add.s64  %rd5, %rd3, 16;
+    add.s64  %rd6, %rd4, 16;
+    ld.global.v4.b32 {%r9, %r10, %r11, %r12}, [%rd5];
+    st.global.v4.b32 [%rd6], {%r9, %r10, %r11, %r12};
+Lnomir:
+    mul.lo.u32 %r9, %r6, 256;
+    add.u32  %r9, %r9, %r5;              // idx
+    setp.ge.u32 %p1, %r9, %r0;
+    @%p1 exit;
+    mul.lo.u32 %r10, %r7, %r0;
+    add.u32  %r10, %r10, %r9;            // b*dim + idx
+    mul.wide.u32 %rd5, %r10, 4;
+    add.s64  %rd7, %rd1, %rd5;           // &out_px[b, idx]
+    mul.wide.u32 %rd6, %r7, 4;
+    add.s64  %rd8, %rd2, %rd6;           // &prompt_ids[b]
+    ld.global.u32 %r11, [%rd8];          // token
+    mul.wide.u32 %rd9, %r11, %r1;
+    add.s64  %rd10, %rd0, %rd9;          // row
+    shr.u32  %r12, %r0, 8;               // nb
+    // plane bases: wq = row + x*192 ; sc = row + nb*192 + x*16 ; d = row + nb*208 + x*2
+    mul.lo.u32 %r13, %r6, 192;
+    cvt.u64.u32 %rd11, %r13;
+    add.s64  %rd11, %rd10, %rd11;        // wq base
+    mul.lo.u32 %r13, %r12, 192;
+    mul.lo.u32 %r14, %r6, 16;
+    add.u32  %r13, %r13, %r14;
+    cvt.u64.u32 %rd12, %r13;
+    add.s64  %rd12, %rd10, %rd12;        // sc base
+    mul.lo.u32 %r13, %r12, 208;
+    mul.lo.u32 %r14, %r6, 2;
+    add.u32  %r13, %r13, %r14;
+    cvt.u64.u32 %rd13, %r13;
+    add.s64  %rd13, %rd10, %rd13;        // d base
+    // thread decomposition
+    shr.u32  %r14, %r5, 7;               // h
+    shr.u32  %r15, %r5, 5;
+    and.b32  %r15, %r15, 3;              // g
+    and.b32  %r16, %r5, 31;              // b31
+    shr.u32  %r17, %r5, 4;               // q4
+    and.b32  %r18, %r15, 1;              // P1
+    setp.ne.u32 %p2, %r18, 0;            // P1
+    and.b32  %r19, %r15, 2;
+    setp.ne.u32 %p3, %r19, 0;            // P2 = (g&2)!=0
+    // ql_off = h*64 + P1*32 + b31 ; qh_off = 128 + h*32 + b31
+    shl.b32  %r19, %r14, 6;
+    mov.u32  %r20, %r18;
+    shl.b32  %r20, %r20, 5;
+    add.u32  %r19, %r19, %r20;
+    add.u32  %r19, %r19, %r16;
+    shl.b32  %r20, %r14, 5;
+    add.u32  %r20, %r20, 128;
+    add.u32  %r20, %r20, %r16;
+    cvt.u64.u32 %rd14, %r19;
+    add.s64  %rd14, %rd11, %rd14;        // ql addr
+    cvt.u64.u32 %rd15, %r20;
+    add.s64  %rd15, %rd11, %rd15;        // qh addr
+    ld.global.u8 %h0, [%rd14];           // ql
+    ld.global.u8 %h1, [%rd15];           // qh
+    cvt.u64.u32 %rd14, %r17;
+    add.s64  %rd14, %rd12, %rd14;        // sc addr
+    ld.global.s8 %h2, [%rd14];           // sc
+    ld.global.u16 %h3, [%rd13];          // d
+    // q6 = ((P2?ql>>4:ql)&0x0f) | (((P2?qh>>4:qh)>>(P1?2:0))&3)<<4 ; -32
+    cvt.u32.u16 %r21, %h0;
+    @%p3 shr.u32 %r21, %r21, 4;
+    and.b32  %r21, %r21, 0x0f;
+    cvt.u32.u16 %r22, %h1;
+    @%p3 shr.u32 %r22, %r22, 4;
+    mov.u32  %r23, %r18;
+    shl.b32  %r23, %r23, 1;              // P1?2:0
+    shr.u32  %r22, %r22, %r23;
+    and.b32  %r22, %r22, 3;
+    shl.b32  %r22, %r22, 4;
+    or.b32   %r21, %r21, %r22;
+    sub.u32  %r21, %r21, 32;
+    add.u32  %r21, %r21, 0x4b400000;
+    mov.b32  %f2, %r21;
+    sub.f32  %f2, %f2, 0fCB400000;       // q_f (exact)
+    // sc_f = magic(sc) ; d_f = f32(d)
+    cvt.s32.s16 %r22, %h2;
+    add.u32  %r22, %r22, 0x4b400000;
+    mov.b32  %f0, %r22;
+    sub.f32  %f0, %f0, 0fCB400000;       // sc_f (exact)
+    cvt.f32.f16 %f1, %h3;                // d_f
+    // t = sc*d ; out = q*t
+    mul.f32  %f3, %f0, %f1;
+    mul.f32  %f4, %f2, %f3;
+    st.global.f32 [%rd7], %f4;
+    exit;
+}

@@ -1,0 +1,169 @@
+//
+// k_sample_candidates — SM61 (GP102 / Tesla P40).
+// Port of sm70/dense/kernels_sample_sm70.inc:5-74. Grid = ceil(vocab/1024),
+// block = 256 (8 warps). Warp w of CTA c handles the four 32-element spans
+// at base = (c*8 + w)*128 + lane. bound = the min of the 64 k_argmax_p1
+// partition maxima (per-thread min of maxima[lane], maxima[lane+32], then
+// warp butterfly with FMIN, 16,8,4,2,1); bound *= (bound < 0 ? penalty :
+// multiplier); bound = min(bound, cap). Per span: keep = (logit >= bound)
+// and (idx < vocab); VOTE.ANY -> a 0/1 "any lane kept" flag stored (by lane
+// 0) into smem[warp*16 + 4v]; kept logits stored to scores at their token
+// index; BAR.SYNC; warp 0 writes masks[c*32 + lane] = smem[lane*4] for all
+// 32 lanes (lanes >= 8 read smem never written — source behavior, kept).
+// SASS VOTE.ANY (Rd, PT, P) -> vote.sync.any.pred + selp 0/1. No
+// LOP3/IMAD.WIDE/SHF needed here.
+// Params (sm70 c0 order 0x160,0x168,0x170,0x178,0x180,0x184,0x188,0x18c):
+//   partition_maxima u64 (k_argmax_p1 scratch: 64 f32 vals @+0, 64 u32 idxs
+//   @+256 — only the vals are read: [lane], [lane+32]), logits u64,
+//   scores u64 (host), masks u64 (host), vocab u32, bound_cap f32,
+//   multiplier f32, penalty f32.
+// grid = ceil(vocab/1024), block = 256, shmem = 128 B (32 u32 masks).
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_sample_candidates(
+    .param .u64 p_maxima,
+    .param .u64 p_logits,
+    .param .u64 p_scores,
+    .param .u64 p_masks,
+    .param .u32 p_vocab,
+    .param .f32 p_cap,
+    .param .f32 p_mult,
+    .param .f32 p_penalty)
+{
+    .reg .pred %p<8>;
+    .reg .b32 %r<16>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<12>;
+    .shared .align 4 .u32 smask[32];
+
+    ld.param.u64 %rd0, [p_maxima];
+    ld.param.u64 %rd1, [p_logits];
+    ld.param.u64 %rd2, [p_scores];
+    ld.param.u64 %rd3, [p_masks];
+    ld.param.u32 %r0,  [p_vocab];
+    ld.param.f32 %f0,  [p_cap];
+    ld.param.f32 %f1,  [p_mult];
+    ld.param.f32 %f2,  [p_penalty];
+
+    mov.u32  %r1, %tid.x;
+    shr.u32  %r2, %r1, 5;                   // warp (0..7)
+    and.b32  %r3, %r1, 31;                  // lane
+    mov.u32  %r4, %ctaid.x;
+
+    // per-thread min of the two partition maxima this lane owns
+    mul.wide.u32 %rd4, %r3, 4;
+    add.s64  %rd4, %rd0, %rd4;
+    ld.global.f32 %f3, [%rd4];              // maxima[lane]
+    ld.global.f32 %f4, [%rd4+128];          // maxima[lane+32]
+    min.f32  %f3, %f3, %f4;
+
+    // base = (ctaid*8 + warp)*128 + lane
+    shl.b32  %r5, %r4, 3;
+    add.u32  %r5, %r5, %r2;
+    shl.b32  %r5, %r5, 7;
+    add.u32  %r6, %r5, %r3;                 // base (element index)
+    mul.wide.u32 %rd5, %r6, 4;
+    add.s64  %rd5, %rd1, %rd5;              // logits + base*4
+    mul.wide.u32 %rd7, %r6, 4;
+    add.s64  %rd6, %rd2, %rd7;              // scores + base*4
+
+    // load the 4 logits (invalid lanes keep -inf)
+    mov.b32  %f5, 0xff800000;               // v0 = -inf
+    setp.lt.u32 %p0, %r6, %r0;
+    @%p0 ld.global.f32 %f5, [%rd5+0];
+    mov.b32  %f6, 0xff800000;               // v1
+    add.u32  %r7, %r6, 32;
+    setp.lt.u32 %p0, %r7, %r0;
+    @%p0 ld.global.f32 %f6, [%rd5+128];
+    mov.b32  %f7, 0xff800000;               // v2
+    add.u32  %r7, %r6, 64;
+    setp.lt.u32 %p0, %r7, %r0;
+    @%p0 ld.global.f32 %f7, [%rd5+256];
+    mov.b32  %f8, 0xff800000;               // v3
+    add.u32  %r7, %r6, 96;
+    setp.lt.u32 %p0, %r7, %r0;
+    @%p0 ld.global.f32 %f8, [%rd5+384];
+
+    // bound = warp-min of the 64 maxima (FMIN butterfly 16,8,4,2,1)
+    mov.b32 %r8, %f3;
+    shfl.sync.bfly.b32 %r9, %r8, 16, 31, 0xffffffff;
+    mov.b32 %f9, %r9;  min.f32 %f3, %f3, %f9;
+    mov.b32 %r8, %f3;
+    shfl.sync.bfly.b32 %r9, %r8, 8, 31, 0xffffffff;
+    mov.b32 %f9, %r9;  min.f32 %f3, %f3, %f9;
+    mov.b32 %r8, %f3;
+    shfl.sync.bfly.b32 %r9, %r8, 4, 31, 0xffffffff;
+    mov.b32 %f9, %r9;  min.f32 %f3, %f3, %f9;
+    mov.b32 %r8, %f3;
+    shfl.sync.bfly.b32 %r9, %r8, 2, 31, 0xffffffff;
+    mov.b32 %f9, %r9;  min.f32 %f3, %f3, %f9;
+    mov.b32 %r8, %f3;
+    shfl.sync.bfly.b32 %r9, %r8, 1, 31, 0xffffffff;
+    mov.b32 %f9, %r9;  min.f32 %f3, %f3, %f9;
+
+    // bound *= (min < 0 ? penalty : multiplier); bound = min(bound, cap)
+    setp.lt.f32 %p1, %f3, 0f00000000;
+    selp.f32 %f10, %f2, %f1, %p1;
+    mul.f32 %f3, %f3, %f10;
+    min.f32 %f3, %f3, %f0;
+
+    // per span: keep, ballot, store scores + park mask in smem
+    setp.eq.u32 %p2, %r3, 0;                // lane 0
+    shl.b32  %r10, %r2, 4;                  // warp*16
+
+    setp.lt.u32 %p3, %r6, %r0;
+    setp.ge.f32 %p5, %f5, %f3;
+    and.pred %p4, %p5, %p3;
+    vote.sync.any.pred %p7, %p4, 0xffffffff;
+    selp.b32 %r11, 1, 0, %p7;
+    @%p4 st.global.f32 [%rd6+0], %f5;
+    @%p2 st.shared.u32 [smask+0], %r11;
+
+    add.u32  %r7, %r6, 32;
+    setp.lt.u32 %p3, %r7, %r0;
+    setp.ge.f32 %p5, %f6, %f3;
+    and.pred %p4, %p5, %p3;
+    vote.sync.any.pred %p7, %p4, 0xffffffff;
+    selp.b32 %r11, 1, 0, %p7;
+    @%p4 st.global.f32 [%rd6+128], %f6;
+    @%p2 st.shared.u32 [smask+4], %r11;
+
+    add.u32  %r7, %r6, 64;
+    setp.lt.u32 %p3, %r7, %r0;
+    setp.ge.f32 %p5, %f7, %f3;
+    and.pred %p4, %p5, %p3;
+    vote.sync.any.pred %p7, %p4, 0xffffffff;
+    selp.b32 %r11, 1, 0, %p7;
+    @%p4 st.global.f32 [%rd6+256], %f7;
+    @%p2 st.shared.u32 [smask+8], %r11;
+
+    add.u32  %r7, %r6, 96;
+    setp.lt.u32 %p3, %r7, %r0;
+    setp.ge.f32 %p5, %f8, %f3;
+    and.pred %p4, %p5, %p3;
+    vote.sync.any.pred %p7, %p4, 0xffffffff;
+    selp.b32 %r11, 1, 0, %p7;
+    @%p4 st.global.f32 [%rd6+384], %f8;
+    @%p2 st.shared.u32 [smask+12], %r11;
+
+    bar.sync 0;
+
+    setp.ne.u32 %p6, %r2, 0;
+    @%p6 exit;
+
+    // warp 0: masks[ctaid*32 + lane] = smem[lane*4]
+    // (k_rmsnorm.ptx convention: the sole .shared var sits at shared-window
+    // offset 0, so a byte offset register is a valid shared address)
+    shl.b32  %r12, %r3, 2;
+    mul.wide.u32 %rd8, %r12, 1;
+    ld.shared.u32 %r13, [%rd8];
+    shl.b32  %r14, %r4, 5;
+    add.u32  %r14, %r14, %r3;               // ctaid*32 + lane
+    mul.wide.u32 %rd9, %r14, 4;
+    add.s64  %rd9, %rd3, %rd9;
+    st.global.u32 [%rd9], %r13;
+    exit;
+}

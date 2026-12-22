@@ -1,0 +1,229 @@
+//
+// k_matvec_q6_k — SM61, port of sm70 k_matvec_q6_k (1w).
+// grid = ((M+3)/4), block = 128: row = ctaid*4 + warp; guard row>=M exits
+// before any barrier. Params (sm70 order): y u64, w u64 (Q6_K native [M,K],
+// row_stride=(K/256)*210), x u64 (f32[K]), M u32, K u32, row_stride u32, add_res u32.
+// Per superblock (EMIT_Q6K_SUPERBLOCK_DOT order): lane h=lane>>4, r=lane&15;
+//   ql_lo u16 @ blk+h*64+2r; ql_hi @ blk+h*64+32+2r; qh u16 @ blk+128+h*32+2r;
+//   sc_i s8 @ blk+192+h*8+(r>>3)+2i (i=0..3); d u16 @ blk+208;
+//   x[g][2] f32 @ x+1024sb+h*512+8r+{0,1,32,33,64,65,96,97} (g=0..3).
+//   Per group: q6a/q6b nibble-packed (−32), q6f = cvt exact;
+//   dot_g = fma(q6bf, x_g1, mul(q6af, x_g0));
+//   bsum = fma(sc3,dot3, fma(sc2,dot2, fma(sc1,dot1, mul(sc0,dot0))));
+//   acc = fma(d, bsum, acc).
+// Butterfly 16,8,4,2,1; lane0 add_res then store.
+//
+.version 7.5
+.target sm_61
+.address_size 64
+
+.visible .entry k_matvec_q6_k(
+    .param .u64 p_y,
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u32 p_m,
+    .param .u32 p_k,
+    .param .u32 p_stride,
+    .param .u32 p_addres)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<40>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<36>;
+    .reg .b16 %h<8>;
+
+    ld.param.u64 %rd0, [p_y];
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_x];
+    ld.param.u32 %r0,  [p_m];
+    ld.param.u32 %r1,  [p_k];
+    ld.param.u32 %r2,  [p_stride];
+    ld.param.u32 %r3,  [p_addres];
+
+    mov.u32  %r4, %tid.x;
+    shr.u32  %r5, %r4, 5;
+    and.b32  %r6, %r4, 31;               // lane
+    mov.u32  %r7, %ctaid.x;
+    mul.lo.u32 %r8, %r7, 4;
+    add.u32  %r9, %r8, %r5;              // row
+    setp.ge.u32 %p0, %r9, %r0;
+    @%p0 exit;
+
+    mul.wide.u32 %rd3, %r9, %r2;
+    add.s64  %rd4, %rd1, %rd3;           // w_row
+    shr.u32  %r10, %r6, 4;               // h
+    and.b32  %r11, %r6, 15;              // r
+    // ql_lo off = h*64 + 2r ; qh off = 128 + h*32 + 2r ; sc off = 192 + h*8 + (r>>3)
+    shl.b32  %r12, %r10, 6;
+    shl.b32  %r13, %r11, 1;
+    add.u32  %r12, %r12, %r13;           // ql_lo off
+    shr.u32  %r14, %r11, 3;
+    shl.b32  %r15, %r10, 3;
+    add.u32  %r15, %r15, 192;
+    add.u32  %r15, %r15, %r14;           // sc base off
+    shl.b32  %r16, %r10, 5;
+    add.u32  %r16, %r16, 128;
+    add.u32  %r16, %r16, %r13;           // qh off
+    shl.b32  %r17, %r10, 9;
+    shl.b32  %r13, %r11, 3;
+    add.u32  %r17, %r17, %r13;           // x off = h*512 + 8r
+    shr.u32  %r18, %r1, 8;               // n_blks
+    mov.u32  %r19, 0;                    // sb
+    mov.f32  %f0, 0f00000000;            // acc
+
+Lbody:
+    setp.ge.u32 %p1, %r19, %r18;
+    @%p1 bra Ldone;
+    mul.lo.u32 %r20, %r19, 210;
+    cvt.u64.u32 %rd5, %r20;
+    add.s64  %rd6, %rd4, %rd5;           // blk
+    cvt.u64.u32 %rd7, %r12;
+    add.s64  %rd8, %rd6, %rd7;           // ql_lo addr
+    ld.global.u16 %h0, [%rd8];           // ql_lo
+    add.s64  %rd9, %rd8, 32;
+    ld.global.u16 %h1, [%rd9];           // ql_hi
+    cvt.u64.u32 %rd7, %r16;
+    add.s64  %rd8, %rd6, %rd7;
+    ld.global.u16 %h2, [%rd8];           // qh
+    cvt.u64.u32 %rd7, %r15;
+    add.s64  %rd8, %rd6, %rd7;           // sc base
+    ld.global.s8 %h4, [%rd8];
+    ld.global.s8 %h5, [%rd8+2];
+    ld.global.s8 %h6, [%rd8+4];
+    ld.global.s8 %h7, [%rd8+6];
+    ld.global.u16 %h3, [%rd6+208];       // d
+    cvt.f32.f16 %f1, %h3;  // d
+    mul.lo.u32 %r21, %r19, 1024;
+    cvt.u64.u32 %rd9, %r21;
+    add.s64  %rd10, %rd2, %rd9;
+    cvt.u64.u32 %rd11, %r17;
+    add.s64  %rd10, %rd10, %rd11;        // x + 1024sb + h*512 + 8r
+    ld.global.f32 %f2,  [%rd10];         // x0[0]
+    ld.global.f32 %f3,  [%rd10+4];       // x0[1]
+    ld.global.f32 %f4,  [%rd10+128];      // x1[0]
+    ld.global.f32 %f5,  [%rd10+132];      // x1[1]
+    ld.global.f32 %f6,  [%rd10+256];      // x2[0]
+    ld.global.f32 %f7,  [%rd10+260];      // x2[1]
+    ld.global.f32 %f8,  [%rd10+384];      // x3[0]
+    ld.global.f32 %f9,  [%rd10+388];     // x3[1]
+    cvt.u32.u16 %r22, %h0;
+    cvt.u32.u16 %r23, %h1;
+    cvt.u32.u16 %r24, %h2;
+    // g0: a=(ql_lo&0xf)|((qh&3)<<4); b=((ql_lo>>4)&0xf)|(((qh>>8)&3)<<4)
+    and.b32  %r25, %r22, 0x0f;
+    and.b32  %r26, %r24, 3;
+    shl.b32  %r26, %r26, 4;
+    or.b32   %r25, %r25, %r26;           // q6a_g0
+    shr.u32  %r27, %r22, 4;
+    and.b32  %r27, %r27, 0x0f;
+    shr.u32  %r28, %r24, 8;
+    and.b32  %r28, %r28, 3;
+    shl.b32  %r28, %r28, 4;
+    or.b32   %r27, %r27, %r28;           // q6b_g0
+    // g1: a=(ql_hi&0xf)|(((qh>>2)&3)<<4); b=((ql_hi>>4)&0xf)|(((qh>>10)&3)<<4)
+    and.b32  %r29, %r23, 0x0f;
+    shr.u32  %r30, %r24, 2;
+    and.b32  %r30, %r30, 3;
+    shl.b32  %r30, %r30, 4;
+    or.b32   %r29, %r29, %r30;           // q6a_g1
+    shr.u32  %r31, %r23, 4;
+    and.b32  %r31, %r31, 0x0f;
+    shr.u32  %r32, %r24, 10;
+    and.b32  %r32, %r32, 3;
+    shl.b32  %r32, %r32, 4;
+    or.b32   %r31, %r31, %r32;           // q6b_g1
+    // g2: a=((ql_lo>>4)&0xf)|(((qh>>4)&3)<<4); b=((ql_lo>>12)&0xf)|(((qh>>12)&3)<<4)
+    shr.u32  %r33, %r22, 4;
+    and.b32  %r33, %r33, 0x0f;
+    shr.u32  %r34, %r24, 4;
+    and.b32  %r34, %r34, 3;
+    shl.b32  %r34, %r34, 4;
+    or.b32   %r33, %r33, %r34;           // q6a_g2
+    shr.u32  %r35, %r22, 12;
+    and.b32  %r35, %r35, 0x0f;
+    shr.u32  %r36, %r24, 12;
+    and.b32  %r36, %r36, 3;
+    shl.b32  %r36, %r36, 4;
+    or.b32   %r35, %r35, %r36;           // q6b_g2
+    // g3: a=((ql_hi>>4)&0xf)|(((qh>>6)&3)<<4); b=((ql_hi>>12)&0xf)|(((qh>>14)&3)<<4)
+    shr.u32  %r37, %r23, 4;
+    and.b32  %r37, %r37, 0x0f;
+    shr.u32  %r38, %r24, 6;
+    and.b32  %r38, %r38, 3;
+    shl.b32  %r38, %r38, 4;
+    or.b32   %r37, %r37, %r38;           // q6a_g3
+    shr.u32  %r39, %r23, 12;
+    and.b32  %r39, %r39, 0x0f;
+    shr.u32  %r24, %r24, 14;
+    and.b32  %r24, %r24, 3;
+    shl.b32  %r24, %r24, 4;
+    or.b32   %r39, %r39, %r24;           // q6b_g3
+    // −32 then exact int→float
+    add.s32  %r25, %r25, -32;
+    add.s32  %r27, %r27, -32;
+    add.s32  %r29, %r29, -32;
+    add.s32  %r31, %r31, -32;
+    add.s32  %r33, %r33, -32;
+    add.s32  %r35, %r35, -32;
+    add.s32  %r37, %r37, -32;
+    add.s32  %r39, %r39, -32;
+    cvt.rn.f32.s32 %f10, %r25;
+    cvt.rn.f32.s32 %f11, %r27;
+    cvt.rn.f32.s32 %f12, %r29;
+    cvt.rn.f32.s32 %f13, %r31;
+    cvt.rn.f32.s32 %f14, %r33;
+    cvt.rn.f32.s32 %f15, %r35;
+    cvt.rn.f32.s32 %f16, %r37;
+    cvt.rn.f32.s32 %f17, %r39;
+    // scales
+    cvt.rn.f32.s16 %f18, %h4;
+    cvt.rn.f32.s16 %f19, %h5;
+    cvt.rn.f32.s16 %f20, %h6;
+    cvt.rn.f32.s16 %f21, %h7;
+    // dots: dot_g = fma(q6bf, x_g1, mul(q6af, x_g0))
+    mul.f32  %f22, %f10, %f2;
+    fma.rn.f32 %f22, %f11, %f3, %f22;    // dot0
+    mul.f32  %f23, %f12, %f4;
+    fma.rn.f32 %f23, %f13, %f5, %f23;    // dot1
+    mul.f32  %f24, %f14, %f6;
+    fma.rn.f32 %f24, %f15, %f7, %f24;    // dot2
+    mul.f32  %f25, %f16, %f8;
+    fma.rn.f32 %f25, %f17, %f9, %f25;    // dot3
+    // bsum + acc
+    mul.f32  %f26, %f18, %f22;
+    fma.rn.f32 %f26, %f19, %f23, %f26;
+    fma.rn.f32 %f26, %f20, %f24, %f26;
+    fma.rn.f32 %f26, %f21, %f25, %f26;   // bsum
+    fma.rn.f32 %f0, %f1, %f26, %f0;      // acc += d*bsum
+    add.u32  %r19, %r19, 1;
+    bra Lbody;
+Ldone:
+    mov.b32 %r22, %f0;
+    shfl.sync.bfly.b32 %r23, %r22, 16, 31, -1;
+    mov.b32 %f27, %r23;  add.f32 %f0, %f0, %f27;
+    mov.b32 %r22, %f0;
+    shfl.sync.bfly.b32 %r23, %r22, 8, 31, -1;
+    mov.b32 %f27, %r23;  add.f32 %f0, %f0, %f27;
+    mov.b32 %r22, %f0;
+    shfl.sync.bfly.b32 %r23, %r22, 4, 31, -1;
+    mov.b32 %f27, %r23;  add.f32 %f0, %f0, %f27;
+    mov.b32 %r22, %f0;
+    shfl.sync.bfly.b32 %r23, %r22, 2, 31, -1;
+    mov.b32 %f27, %r23;  add.f32 %f0, %f0, %f27;
+    mov.b32 %r22, %f0;
+    shfl.sync.bfly.b32 %r23, %r22, 1, 31, -1;
+    mov.b32 %f27, %r23;  add.f32 %f0, %f0, %f27;
+
+    setp.ne.u32 %p4, %r6, 0;
+    @%p4 bra Lstore;
+    mul.wide.u32 %rd4, %r9, 4;
+    add.s64  %rd4, %rd0, %rd4;
+    setp.eq.u32 %p5, %r3, 0;
+    @!%p5 bra Lnoadd;
+    ld.global.f32 %f28, [%rd4];
+    add.f32  %f0, %f0, %f28;
+Lnoadd:
+    st.global.f32 [%rd4], %f0;
+Lstore:
+    exit;
+}

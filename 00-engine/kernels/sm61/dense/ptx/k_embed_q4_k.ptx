@@ -1,0 +1,117 @@
+//
+// k_embed_q4_k — SM61 (GP102 / Tesla P40), port of the sm70 Q4_K embed kernel.
+// Dequantizes one GGML_TYPE_Q4_K embedding row (native layout, 144 B / 256-elem
+// superblock) to FP32 out_x[dim]. grid = (dim/256), block = 256, one thread per
+// element. Params (declared in sm70 c[0][0x160+] order -> 0x140+ bank):
+//   emb u64, out u64, state u64 ([+0]=u32 token_id), dim u32, row_stride u32.
+// Per element e = ctaid*256+tid: c = (e>>6)&3, p = (e>>5)&7, t = e&31;
+// qs byte @ blk+16+32c+t; q = (p&1) ? byte>>4 : byte&0xf; sc/m per §1.1
+// (p<4 raw &0x3f; p>=4 recon 6-bit); d/dmin exact f16 widen;
+// out = FFMA_NEGC(round(d*sc), q, round(dmin*m)) — 3 roundings.
+// DEVIATION (documented): the sm70 thread-0 vpos mirror side effect
+// ([state+4] -> [vpos+4], param 0x180) is DROPPED, consistent with the existing
+// k_embed_dequant.ptx / k_embed_batch.ptx ports.
+//
+.version 7.5
+.target sm_61
+.address_size 64
+
+.visible .entry k_embed_q4_k(
+    .param .u64 p_emb,
+    .param .u64 p_out,
+    .param .u64 p_state,
+    .param .u32 p_dim,
+    .param .u32 p_stride)
+{
+    .reg .pred %p<4>;
+    .reg .b32 %r<28>;
+    .reg .b64 %rd<10>;
+    .reg .f32 %f<10>;
+    .reg .b16 %h<4>;
+
+    ld.param.u64 %rd0, [p_emb];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u64 %rd2, [p_state];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.u32 %r1,  [p_stride];
+
+    mov.u32  %r2, %tid.x;
+    mov.u32  %r3, %ctaid.x;
+    mul.lo.u32 %r4, %r3, 256;
+    add.u32  %r5, %r4, %r2;              // idx = e
+    setp.ge.u32 %p0, %r5, %r0;
+    @%p0 exit;
+
+    ld.global.u32 %r6, [%rd2];           // token_id
+    mul.wide.u32 %rd3, %r6, %r1;         // token * row_stride
+    add.s64  %rd4, %rd0, %rd3;           // row base
+    mul.lo.u32 %r7, %r3, 144;            // ctaid * 144
+    cvt.u64.u32 %rd5, %r7;
+    add.s64  %rd4, %rd4, %rd5;           // blk base (native)
+
+    // header: d/dmin f16 pair; w1..w3 = scales[0..11]
+    ld.global.u16 %h0, [%rd4];           // d
+    ld.global.u16 %h1, [%rd4+2];         // dmin
+    ld.global.u32 %r8,  [%rd4+4];        // scales[0..3]
+    ld.global.u32 %r9,  [%rd4+8];        // scales[4..7]
+    ld.global.u32 %r10, [%rd4+12];       // scales[8..11]
+    cvt.f32.f16 %f0, %h0;                // d   (exact widen)
+    cvt.f32.f16 %f1, %h1;                // dmin
+
+    // qs byte @ blk + 16 + (tid>>6)*32 + (tid&31)
+    shr.u32  %r11, %r2, 6;
+    mul.lo.u32 %r11, %r11, 32;
+    and.b32  %r12, %r2, 31;
+    add.u32  %r11, %r11, %r12;
+    add.u32  %r11, %r11, 16;
+    cvt.u64.u32 %rd6, %r11;
+    add.s64  %rd7, %rd4, %rd6;
+    ld.global.u8 %r13, [%rd7];           // qs byte
+
+    // p = tid>>5; P1 = p&1 (nibble/byte hi); P2 = p>=4 (recon); shift = (p&3)*8
+    shr.u32  %r14, %r2, 5;               // p
+    and.b32  %r15, %r14, 1;
+    setp.ne.u32 %p1, %r15, 0;            // P1
+    setp.ge.u32 %p2, %r14, 4;            // P2
+    and.b32  %r16, %r14, 3;
+    shl.b32  %r16, %r16, 3;              // shift
+
+    // q = P1 ? (byte>>4)&0xf : byte&0xf
+    shr.u32  %r17, %r13, 4;
+    and.b32  %r17, %r17, 0x0f;
+    and.b32  %r18, %r13, 0x0f;
+    selp.b32 %r19, %r17, %r18, %p1;      // q
+
+    // sel_sc = P2 ? recon_sc : raw_sc ; sel_m = P2 ? recon_m : raw_m
+    and.b32  %r20, %r8,  0x3f3f3f3f;     // raw sc
+    and.b32  %r21, %r9,  0x3f3f3f3f;     // raw m
+    shr.u32  %r22, %r8,  2;
+    and.b32  %r22, %r22, 0x30303030;
+    and.b32  %r23, %r10, 0x0f0f0f0f;
+    or.b32   %r22, %r22, %r23;           // recon sc
+    shr.u32  %r23, %r9,  2;
+    and.b32  %r23, %r23, 0x30303030;
+    shr.u32  %r24, %r10, 4;
+    and.b32  %r24, %r24, 0x0f0f0f0f;
+    or.b32   %r23, %r23, %r24;           // recon m
+    selp.b32 %r25, %r22, %r20, %p2;
+    selp.b32 %r26, %r23, %r21, %p2;
+    shr.b32  %r25, %r25, %r16;
+    shr.b32  %r26, %r26, %r16;
+    and.b32  %r25, %r25, 0xff;           // sc (0..63)
+    and.b32  %r26, %r26, 0xff;           // m  (0..63)
+
+    cvt.rn.f32.s32 %f2, %r19;            // q  exact
+    cvt.rn.f32.s32 %f3, %r25;            // sc exact
+    cvt.rn.f32.s32 %f4, %r26;            // m  exact
+
+    mul.f32  %f5, %f0, %f3;              // d*sc   (rounding 1)
+    mul.f32  %f6, %f1, %f4;              // dmin*m (rounding 2)
+    neg.f32  %f7, %f6;
+    fma.rn.f32 %f8, %f5, %f2, %f7;       // (d*sc)*q - dmin*m (rounding 3)
+
+    mul.wide.u32 %rd8, %r5, 4;
+    add.s64  %rd9, %rd1, %rd8;
+    st.global.f32 [%rd9], %f8;
+    exit;
+}

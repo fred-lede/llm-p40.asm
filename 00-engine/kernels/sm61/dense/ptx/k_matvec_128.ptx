@@ -1,0 +1,146 @@
+//
+// k_matvec_128 — SM61 (GP102 / Tesla P40).
+// Port of sm86/dense/matvec_128.inc (MATVEC_128 0 + DOT_128 0x168). The
+// K % 256 == 128 path: each warp covers 128 columns per iteration, so one
+// warp per output row (row = ctaid*4 + warp) and iters = K / 128. Per pass
+// p, lane l takes the 4 int8 weights at 128p + 4l and the FP16 scale
+// s[4p + (l>>3)]; partial = (w0*x0 + w2*x2) + (w1*x1 + w3*x3) — a is the
+// even-j chain seeded by FMUL, b the odd-j chain, one FMA each; then
+// acc = fma(partial, f32(scale), acc). Warp butterfly (16,8,4,2,1); lane 0
+// stores y[row], adding the old y first when add_res != 0. Q8_0 planar row:
+// K int8 then K/32 FP16 scales, row_stride = K + K/16.
+// sm86 IMAD.WIDE / SHF / PRMT decomposed to mul.wide / shl+shr.s32 (PRMT
+// sign-extend selector bytes) — no LOP3/IMAD.WIDE/SHF in this PTX.
+// Params (sm86 c0 order 0x160,0x168,0x170,0x178,0x17c,0x180,0x184):
+//   y u64, w u64, x u64, M u32, K u32, row_stride u32, add_res u32.
+// grid = ceil(M/4), block = 128, no shared memory.
+//
+.version 7.8
+.target sm_61
+.address_size 64
+
+.visible .entry k_matvec_128(
+    .param .u64 p_y,
+    .param .u64 p_w,
+    .param .u64 p_x,
+    .param .u32 p_m,
+    .param .u32 p_k,
+    .param .u32 p_stride,
+    .param .u32 p_addres)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<24>;
+    .reg .b64 %rd<16>;
+    .reg .f32 %f<24>;
+    .reg .b16 %h<4>;
+
+    ld.param.u64 %rd0, [p_y];
+    ld.param.u64 %rd1, [p_w];
+    ld.param.u64 %rd2, [p_x];
+    ld.param.u32 %r0,  [p_m];
+    ld.param.u32 %r1,  [p_k];
+    ld.param.u32 %r2,  [p_stride];
+    ld.param.u32 %r3,  [p_addres];
+
+    mov.u32  %r4, %tid.x;
+    shr.u32  %r5, %r4, 5;                   // warp
+    and.b32  %r6, %r4, 31;                  // lane
+    mov.u32  %r7, %ctaid.x;
+    shl.b32  %r8, %r7, 2;
+    add.u32  %r9, %r8, %r5;                 // row
+    setp.ge.u32 %p0, %r9, %r0;
+    @%p0 exit;
+
+    mul.wide.u32 %rd3, %r9, %r2;            // row * row_stride
+    add.s64  %rd4, %rd1, %rd3;              // w row base
+    shl.b32  %r10, %r6, 2;                  // q_off = lane*4
+    shr.u32  %r11, %r6, 3;
+    shl.b32  %r11, %r11, 1;
+    add.u32  %r11, %r11, %r1;               // s_off = K + (lane>>3)*2
+    shl.b32  %r12, %r6, 4;                  // x_off = lane*16 (bytes)
+    mov.u32  %r13, 0;                       // pass p
+    shr.u32  %r14, %r1, 7;                  // iters = K / 128
+    mov.f32  %f0, 0f00000000;               // acc
+
+L128_body:
+    // w bytes at w row + 128p + lane*4
+    mov.u32  %r15, %r13;
+    shl.b32  %r15, %r15, 7;
+    add.u32  %r15, %r15, %r10;
+    cvt.u64.u32 %rd5, %r15;
+    add.s64  %rd5, %rd4, %rd5;
+    ld.global.u32 %r16, [%rd5];             // w0..w3 (int8)
+    // scale at w row + K + (lane>>3)*2 + 8p
+    shl.b32  %r17, %r13, 3;
+    add.u32  %r17, %r17, %r11;
+    cvt.u64.u32 %rd6, %r17;
+    add.s64  %rd6, %rd4, %rd6;
+    ld.global.u16 %h0, [%rd6];
+    cvt.f32.f16 %f1, %h0;                   // scale
+    // x at 128p*4 + lane*16 bytes
+    shl.b32  %r18, %r13, 9;                 // 512p bytes
+    add.u32  %r18, %r18, %r12;
+    mul.wide.u32 %rd7, %r18, 1;
+    add.s64  %rd8, %rd2, %rd7;
+    ld.global.f32 %f2, [%rd8+0];            // x0
+    ld.global.f32 %f3, [%rd8+4];            // x1
+    ld.global.f32 %f4, [%rd8+8];            // x2
+    ld.global.f32 %f5, [%rd8+12];           // x3
+
+    // unpack the 4 int8 (PRMT sign-extend -> shl/shr.s32) and I2F
+    shl.b32  %r19, %r16, 0;
+    shr.s32  %r19, %r19, 24;
+    cvt.rn.f32.s32 %f6, %r19;               // w0
+    shl.b32  %r19, %r16, 8;
+    shr.s32  %r19, %r19, 24;
+    cvt.rn.f32.s32 %f7, %r19;               // w1
+    shl.b32  %r19, %r16, 16;
+    shr.s32  %r19, %r19, 24;
+    cvt.rn.f32.s32 %f8, %r19;               // w2
+    shl.b32  %r19, %r16, 24;
+    shr.s32  %r19, %r19, 24;
+    cvt.rn.f32.s32 %f9, %r19;               // w3
+
+    // a = even-j chain (FMUL seed), b = odd-j chain, partial = a + b
+    mul.f32  %f10, %f6, %f2;                // a = w0*x0
+    mul.f32  %f11, %f7, %f3;                // b = w1*x1
+    fma.rn.f32 %f10, %f8, %f4, %f10;
+    fma.rn.f32 %f11, %f9, %f5, %f11;
+    add.f32  %f10, %f10, %f11;
+    fma.rn.f32 %f0, %f10, %f1, %f0;         // acc = fma(partial, scale, acc)
+
+    add.u32  %r13, %r13, 1;
+    setp.ge.u32 %p1, %r13, %r14;            // passes done?
+    @%p1 bra L128_done;
+    bra L128_body;
+L128_done:
+
+    // warp butterfly (16,8,4,2,1)
+    mov.b32 %r20, %f0;
+    shfl.sync.bfly.b32 %r21, %r20, 16, 31, 0xffffffff;
+    mov.b32 %f12, %r21;  add.f32 %f0, %f0, %f12;
+    mov.b32 %r20, %f0;
+    shfl.sync.bfly.b32 %r21, %r20, 8, 31, 0xffffffff;
+    mov.b32 %f12, %r21;  add.f32 %f0, %f0, %f12;
+    mov.b32 %r20, %f0;
+    shfl.sync.bfly.b32 %r21, %r20, 4, 31, 0xffffffff;
+    mov.b32 %f12, %r21;  add.f32 %f0, %f0, %f12;
+    mov.b32 %r20, %f0;
+    shfl.sync.bfly.b32 %r21, %r20, 2, 31, 0xffffffff;
+    mov.b32 %f12, %r21;  add.f32 %f0, %f0, %f12;
+    mov.b32 %r20, %f0;
+    shfl.sync.bfly.b32 %r21, %r20, 1, 31, 0xffffffff;
+    mov.b32 %f12, %r21;  add.f32 %f0, %f0, %f12;
+
+    setp.ne.u32 %p2, %r6, 0;
+    @%p2 exit;
+    mul.wide.u32 %rd9, %r9, 4;
+    add.s64  %rd10, %rd0, %rd9;
+    setp.eq.u32 %p3, %r3, 0;
+    @!%p3 bra L128_store;
+    ld.global.f32 %f13, [%rd10];
+    add.f32  %f0, %f0, %f13;
+L128_store:
+    st.global.f32 [%rd10], %f0;
+    exit;
+}

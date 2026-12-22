@@ -1,0 +1,129 @@
+//
+// k_embed_batch_q4_k — SM61, port of sm70 k_embed_batch_q4_k (prefill).
+// Dequantizes prompt_ids[0..B-1] rows of Q4_K embed -> PX[B, dim] f32.
+// grid = (dim/256, B, 1), block = 256.
+// Params (sm70 order): emb u64, out_px u64, prompt_ids u64, dim u32,
+// row_stride u32 ((dim/256)*144), mir_src u64, mir_dst u64.
+// MIR: thread (0,0,0) copies 16 bytes [mir_src+16] -> [mir_dst+16].
+// Per thread idx = ctaid.x*256 + tid (guard idx >= dim exits):
+//   token = prompt_ids[ctaid.y]; out = out_px + (b*dim+idx)*4;
+//   row = emb + token*row_stride;
+//   qs u8 @ row + ctaid.x*128 + (tid>>6)*32 + (tid&31);
+//   hdr 8B @ row + dim/2 + ctaid.x*32 + (tid>>6)*8
+//     = {d f16, dmin f16, s0, s1, s2, s3, pad, pad};
+//   P1 = (tid>>5)&1; nib = (P1 ? qs>>4 : qs) & 0x0f;
+//   scA = P1 ? s1 : s0;  scB = P1 ? s3 : s2;   (exact magic f32)
+//   q_f = magic(nib); t1 = mul(d, scA); t2 = mul(dmin, scB);
+//   out = fma(t1, q_f, -t2)   [sm70 FFMA_NEGC: (d*scA)*q - dmin*scB].
+//
+.version 7.5
+.target sm_61
+.address_size 64
+
+.visible .entry k_embed_batch_q4_k(
+    .param .u64 p_emb,
+    .param .u64 p_out,
+    .param .u64 p_ids,
+    .param .u32 p_dim,
+    .param .u32 p_stride,
+    .param .u64 p_mirsrc,
+    .param .u64 p_mirdst)
+{
+    .reg .pred %p<6>;
+    .reg .b32 %r<32>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<12>;
+    .reg .b16 %h<4>;
+
+    ld.param.u64 %rd0, [p_emb];
+    ld.param.u64 %rd1, [p_out];
+    ld.param.u64 %rd2, [p_ids];
+    ld.param.u32 %r0,  [p_dim];
+    ld.param.u32 %r1,  [p_stride];
+    ld.param.u64 %rd3, [p_mirsrc];
+    ld.param.u64 %rd4, [p_mirdst];
+
+    mov.u32  %r5, %tid.x;
+    mov.u32  %r6, %ctaid.x;
+    mov.u32  %r7, %ctaid.y;              // b
+    // MIR copy by thread (0,0,0) only
+    or.b32   %r8, %r5, %r6;
+    or.b32   %r8, %r8, %r7;
+    setp.ne.u32 %p0, %r8, 0;
+    @%p0 bra Lnomir;
+    add.s64  %rd5, %rd3, 16;
+    add.s64  %rd6, %rd4, 16;
+    ld.global.v4.b32 {%r9, %r10, %r11, %r12}, [%rd5];
+    st.global.v4.b32 [%rd6], {%r9, %r10, %r11, %r12};
+Lnomir:
+    mul.lo.u32 %r8, %r6, 256;
+    add.u32  %r8, %r8, %r5;              // idx
+    setp.ge.u32 %p1, %r8, %r0;
+    @%p1 exit;
+    mul.lo.u32 %r9, %r7, %r0;
+    add.u32  %r9, %r9, %r8;              // b*dim + idx
+    mul.wide.u32 %rd5, %r9, 4;
+    add.s64  %rd7, %rd1, %rd5;           // &out_px[b, idx]
+    mul.wide.u32 %rd5, %r7, 4;
+    add.s64  %rd6, %rd2, %rd5;           // &prompt_ids[b]
+    ld.global.u32 %r10, [%rd6];          // token
+    mul.wide.u32 %rd8, %r10, %r1;
+    add.s64  %rd9, %rd0, %rd8;           // row_ptr
+    // qs addr: row + ctaid.x*128 + (tid>>6)*32 + (tid&31)
+    shr.u32  %r11, %r5, 6;
+    and.b32  %r12, %r5, 31;
+    shl.b32  %r11, %r11, 5;
+    add.u32  %r11, %r11, %r12;
+    shl.b32  %r12, %r6, 7;               // ctaid.x*128
+    add.u32  %r11, %r11, %r12;
+    cvt.u64.u32 %rd10, %r11;
+    add.s64  %rd10, %rd9, %rd10;
+    ld.global.u8 %h0, [%rd10];           // qs byte
+    // hdr addr: row + dim/2 + ctaid.x*32 + (tid>>6)*8
+    shr.u32  %r13, %r0, 1;
+    shr.u32  %r14, %r5, 6;
+    shl.b32  %r14, %r14, 3;
+    add.u32  %r13, %r13, %r14;
+    shl.b32  %r15, %r6, 5;
+    add.u32  %r13, %r13, %r15;
+    cvt.u64.u32 %rd11, %r13;
+    add.s64  %rd11, %rd9, %rd11;
+    ld.global.u16 %h1, [%rd11];          // d
+    ld.global.u16 %h2, [%rd11+2];        // dmin
+    ld.global.u32 %r16, [%rd11+4];       // {s0, s1, s2, s3}
+    cvt.f32.f16 %f0, %h1;                // d
+    cvt.f32.f16 %f1, %h2;                // dmin
+    // P1 = (tid>>5)&1
+    shr.u32  %r17, %r5, 5;
+    and.b32  %r17, %r17, 1;
+    setp.ne.u32 %p2, %r17, 0;
+    // nib = (P1 ? qs>>4 : qs) & 0x0f
+    cvt.u32.u16 %r18, %h0;               // qs byte as u32
+    @%p2 shr.u32 %r18, %r18, 4;
+    and.b32  %r18, %r18, 0x0f;           // nib
+    // scA = (hw1 >> 8*P1) & 0xff ; scB = (hw1 >> 16+8*P1) & 0xff
+    mov.u32  %r19, %r17;
+    shl.b32  %r19, %r19, 3;              // 8*P1
+    shr.u32  %r20, %r16, %r19;
+    and.b32  %r20, %r20, 0xff;           // scA
+    add.u32  %r21, %r19, 16;
+    shr.u32  %r21, %r16, %r21;
+    and.b32  %r21, %r21, 0xff;           // scB
+    // magic floats (exact)
+    add.u32  %r20, %r20, 0x4b400000;
+    mov.b32  %f2, %r20;
+    sub.f32  %f2, %f2, 0fCB400000;       // scA_f
+    add.u32  %r21, %r21, 0x4b400000;
+    mov.b32  %f3, %r21;
+    sub.f32  %f3, %f3, 0fCB400000;       // scB_f
+    add.u32  %r18, %r18, 0x4b400000;
+    mov.b32  %f4, %r18;
+    sub.f32  %f4, %f4, 0fCB400000;       // q_f
+    // t1 = d*scA ; t2 = dmin*scB ; out = fma(t1, q_f, -t2)
+    mul.f32  %f5, %f0, %f2;
+    mul.f32  %f6, %f1, %f3;
+    neg.f32  %f6, %f6;
+    fma.rn.f32 %f7, %f5, %f4, %f6;
+    st.global.f32 [%rd7], %f7;
+    exit;
+}

@@ -59,7 +59,7 @@ def declared_streams():
     committed .incs; stub = the shared EXIT-only stream (None if absent)."""
     import re
     streams, stub = {}, None
-    for inc in ("sass_sm61.inc", "sass_prefill_sm61.inc"):
+    for inc in ("sass_sm61.inc", "sass_prefill_sm61.inc", "sass_decode_sm61.inc"):
         text = (HERE / inc).read_text()
         for m in re.finditer(r"%macro (K_\w+?)_SASS 0\n(.*?)%endmacro", text, re.S):
             macro, body = m.group(1), m.group(2)
@@ -271,6 +271,19 @@ class ReferenceTests(unittest.TestCase):
         self.assertFalse(np.array_equal(a_kc[0, pos], kc[0, pos]))
 
 
+class ReferenceDecodeTests(unittest.TestCase):
+    """Task-4 decode-extra references: run reference_decode_sm61.py's own
+    __main__ self-test as a subprocess (offline, no GPU needed)."""
+
+    def test_reference_decode_self_test(self):
+        import subprocess
+        r = subprocess.run([sys.executable, "-B",
+                            str(HERE / "reference_decode_sm61.py")],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertIn("PASSED", r.stdout)
+
+
 class GpuKernelTests(unittest.TestCase):
     """Kernel SASS output vs reference_sm61.py on the GPU, per the brief's
     tolerance contract: bitwise for integer paths, <=1e-5 relative for
@@ -416,8 +429,9 @@ class GpuKernelTests(unittest.TestCase):
         kc2, vc2 = kc.copy(), vc.copy()
         # state[0] = scratch u32, state[1] (byte +4) = pos u32 (kernel ABI)
         state = np.array([0, pos], np.uint32)
-        # 18-param ABI (0x140..0x1b0, struct <11QIIfffII): pos lives in state[1];
-        # kv_head_stride = bytes per kv head = max_seq * 128 * 4
+        # 20-param ABI (0x140..0x1d8, struct <11QIIfffIIQQ): pos lives in
+        # state[1]; kv_head_stride = bytes per kv head = max_seq * 128 * 4;
+        # p_px_q8/p_px_sc = 0 -> fp32 att_out path (task-4 fused Q8_1 out)
         self.run_gpu_kernel("k_fused_qk_rope_gqa",
                             [out.ctypes.data, q.ctypes.data, k.ctypes.data,
                              v.ctypes.data, qn.ctypes.data, kn.ctypes.data,
@@ -429,7 +443,9 @@ class GpuKernelTests(unittest.TestCase):
                              np.array([1e-6], np.float32).ctypes.data,
                              np.array([1 / 128], np.float32).ctypes.data,
                              np.array([group], np.uint32).ctypes.data,
-                             np.array([1], np.uint32).ctypes.data],
+                             np.array([1], np.uint32).ctypes.data,
+                             np.zeros(1, np.uint64).ctypes.data,
+                             np.zeros(1, np.uint64).ctypes.data],
                             (n_heads, 1, 1), (512, 1, 1), 9856, out)
         self._compare(out, want, bitwise=False)
 
