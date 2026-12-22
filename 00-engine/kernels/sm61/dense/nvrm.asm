@@ -830,7 +830,8 @@ gpu_dma_copy:
     mov     [r8 + rcx*4], eax
     inc     ecx
     mov     eax, r9d
-    shr     eax, 2
+    and     eax, -4                    ; SEMAPHOREB field 31:2 (clc06f.h:79): word = sem_lo & ~3
+                                       ; (UVM uvm_maxwell_host.c:194-200 roundtrip); >>2 mislands
     mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHOREB, 1)
     inc     ecx
     mov     [r8 + rcx*4], eax
@@ -841,7 +842,7 @@ gpu_dma_copy:
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHORED, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], SEMOP_RELEASE | SEMD_RELEASE_SIZE_4BYTE
+    mov     dword [r8 + rcx*4], SEMOP_RELEASE | SEMD_RELEASE_SIZE_4BYTE | SEMD_RELEASE_WFI_DIS
     inc     ecx
 
     mov     rdi, r8

@@ -313,6 +313,10 @@
 %define SEMOP_RELEASE              0x00000002
 %define SEMOP_ACQ_GEQ              0x00000004
 %define SEMD_RELEASE_SIZE_4BYTE    (1 << 24)
+; clc06f.h:92-94: RELEASE_WFI 20:20 (EN=0, DIS=1). GP102 requires DIS on
+; SEMAPHORED — without bit 20 the release never lands (P40 battery A/B:
+; D=0x1000002 MISS vs 0x1100002 HIT, ring target, everything else equal).
+%define SEMD_RELEASE_WFI_DIS       (1 << 20)
 
 ; NVC0C0 compute methods — offsets IDENTICAL to NVC3C0 for everything used
 ; (RESEARCH §1 table; clc0c0.h:33,51,288?,322,346,355,362,370,392,500,506,652)

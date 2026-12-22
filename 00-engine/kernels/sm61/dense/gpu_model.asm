@@ -43,6 +43,19 @@ extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
 %define GPU_ALLOC_WC        16
 %define GPU_ALLOC_CACHED    32
 
+; --- Ring-internal semaphore slot (mirrors nvrm.asm:57,77-80) ---
+; GMOD_SEM_VA must live inside the 3 MiB GPFIFO buffer: that VA range is
+; mapped in the compute channel's GMMU/HVASPACE, so engine semaphore writes
+; land there (battery ring-target HITs). Fresh low-VA sysmem allocs
+; (GMOD_SYS_CTRL etc.) are DMA-mapped only (NVOS46, nvrm.asm:531) — off-ring
+; sem writes never land and wedge the channel (battery MISSes). The ring is
+; CPU-mapped (WC) at the same VA, so gpu_wait_u64 polling still works.
+; Slot 0x270000 collides with nothing: compute ring 0x000000-0x07FFFF,
+; compute USERD 0x080000, copy ring 0x100000-0x17FFFF, copy USERD 0x180000,
+; gpu_init NOP-probe PB 0x210000 (nvrm.asm:1551).
+%define GPU_GPFIFO_VA       96      ; g_gpu context offset: ring base VA
+%define GPFIFO_SEM_SLOT     0x270000
+
 ; --- Shared symbols (tokenizer.asm, math.asm, syscalls.asm) ---
 extern sys_openat_ro
 extern sys_close
@@ -110,7 +123,7 @@ extern k_copy_last_x
 %define GMOD_VRAM_VCACHE    72
 %define GMOD_SYS_CTRL       80      ; low-VA sysmem (state, sem, pushbufs, prompt_ids, QMDs, chains)
 %define GMOD_STATE_VA       88      ; +0x00000: {tok, pos, out_tok, pad, B, start_pos, B_pad}
-%define GMOD_SEM_VA         96      ; +0x00100: u64 sem_done
+%define GMOD_SEM_VA         96      ; u64 sem_done — ring slot (GPFIFO_SEM_SLOT)
 %define GMOD_PB_PREFILL_VA  104     ; +0x00200
 %define GMOD_PB_DECODE_VA   112     ; +0x00300
 %define GMOD_QMDS_VA        120     ; slot i starts at base + i * 1024
@@ -1745,7 +1758,10 @@ gpu_model_init:
     jz      .err_alloc
     mov     [rbp + GMOD_SYS_CTRL], rax
     mov     [rbp + GMOD_STATE_VA], rax
-    lea     rcx, [rax + 0x00100]
+    ; sem_done lives ring-internally, NOT at SYS_CTRL+0x100: engine sem
+    ; writes only land on GMMU-resident VAs (see GPFIFO_SEM_SLOT above).
+    mov     rcx, [g_gpu + GPU_GPFIFO_VA]
+    add     rcx, GPFIFO_SEM_SLOT
     mov     [rbp + GMOD_SEM_VA], rcx
     mov     qword [rcx], 0
     lea     rcx, [rax + 0x00180]
@@ -3063,7 +3079,10 @@ gpu_model_init:
     mov     [r8 + rcx*4], eax
     inc     ecx
     mov     eax, r9d
-    shr     eax, 2
+    and     eax, -4                    ; SEMAPHOREB field OFFSET_LOWER is 31:2 (clc06f.h:79):
+                                       ; word bits [31:2] hold addr[31:2] → word = sem_lo & ~3
+                                       ; (UVM uvm_maxwell_host.c:194-200 READ/HWVALUE roundtrip).
+                                       ; >>2 landed the release at ~addr/4 → silent timeout, no Xid
     mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHOREB, 1)
     inc     ecx
     mov     [r8 + rcx*4], eax
@@ -3074,7 +3093,7 @@ gpu_model_init:
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHORED, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], SEMOP_RELEASE | SEMD_RELEASE_SIZE_4BYTE
+    mov     dword [r8 + rcx*4], SEMOP_RELEASE | SEMD_RELEASE_SIZE_4BYTE | SEMD_RELEASE_WFI_DIS
     inc     ecx
     sfence
     mov     rdi, r8
