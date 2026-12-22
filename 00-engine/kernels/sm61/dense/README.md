@@ -24,7 +24,7 @@ Pure Linux x86-64 NASM + hand-assembled NVIDIA Pascal `SM61` SASS LLM inference 
 - **Audit transparency:** `audit_sass_sm61.py` separates real kernels from stubs/aliases, word-verifies nvdisasm NOP-run quirks against canonical `0x50B0000000070F00`, and checks containment in the linked image; `provenance_sm61.py` recompiles every `ptx/*.ptx` and compares against the linked `.rodata` byte-for-byte (dual ptxas generations: `-O0` = 44 streams, default-opt = 7).
 - Shared host helpers (`sampling.asm`, `tokenizer_gguf.asm`, `chat_io.inc`, `gguf_consts.inc`, pretokenizer) and verifiers are reused from `../../sm86/dense` via `BASE`.
 
-> **Scope note:** Linux Static ELF engine only (`bin/asm-llm-gpu`, `bin/asm-llm-server`, `bin/llm-asm`). UEFI bare-metal is excluded (P40 lacks GSP-RM). Single-GPU build: `--pp`/`--tp` > 1 and `--kv-fp16` are rejected during argument parsing, **before any `/dev/nvidia*` open** (`main.asm:390-392`/`:533` gpu-range, `:213`/`:567-571` kv-fp16; `gpu_init` is only reached from `gpu_model.asm:1343` after parsing). Out of scope by spec: 32B+ models, MoE, TP/PP, Maxwell, FP16 KV cache.
+> **Scope note:** Linux Static ELF engine only (`bin/asm-llm-gpu`, `bin/asm-llm-server`, `bin/llm-asm`). UEFI bare-metal is excluded (P40 lacks GSP-RM). Single-GPU build: `--pp`/`--tp` > 1 and `--kv-fp16` are rejected during argument parsing, **before any `/dev/nvidia*` open** (`main.asm:390-392`/`:533` gpu-range, `:213`/`:567-572` kv-fp16; `gpu_init` is only reached from `gpu_model.asm:1343` after parsing). Out of scope by spec: 32B+ models, MoE, TP/PP, Maxwell, FP16 KV cache.
 
 ## Build & Verify (offline)
 
@@ -38,9 +38,14 @@ make TARGET=nvidia-p40 verify-static
 make -C kernels/sm61/dense audit test-gguf-cpu test-sampling test-core
 python3 -m unittest discover -s tools/sass-toolchain -v
 
-# Differential SASS verification against nvdisasm
-# Use a CUDA 12.x nvdisasm (e.g. NVDISASM=/usr/bin/nvdisasm, 12.0.140 on the
-# reference host): CUDA 13.x dropped Pascal (SM61) support.
+# Differential SASS verification against nvdisasm — CURRENTLY BLOCKED on
+# CUDA 12.0.140: `nvdisasm -b SM61` misdecodes control words on the full
+# image, so this command fails deterministically (Makefile:116 Error 2) on
+# this host. Kept here as the intended differential (it works on Volta, where
+# the sm70 README borrowed it from); pending toolchain work. Use a CUDA 12.x
+# nvdisasm when retried (CUDA 13.x dropped Pascal/SM61 support).
+# Working differential today: byte-exact ptxas provenance via `make audit`
+# above (PROVENANCE OK, 51/51 streams) + the audit's word-verified NOP checks.
 make TARGET=nvidia-p40 verify-sass NVDISASM=/usr/bin/nvdisasm
 ```
 
