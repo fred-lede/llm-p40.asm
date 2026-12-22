@@ -100,7 +100,7 @@ Lscan_done:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r10, %r8, 16, 31, -1;
     setp.lt.u32 %p4, %r10, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r10;
@@ -111,7 +111,7 @@ Lscan_done:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r10, %r8, 8, 31, -1;
     setp.lt.u32 %p4, %r10, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r10;
@@ -122,7 +122,7 @@ Lscan_done:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r10, %r8, 4, 31, -1;
     setp.lt.u32 %p4, %r10, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r10;
@@ -133,7 +133,7 @@ Lscan_done:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r10, %r8, 2, 31, -1;
     setp.lt.u32 %p4, %r10, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r10;
@@ -144,7 +144,7 @@ Lscan_done:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r10, %r8, 1, 31, -1;
     setp.lt.u32 %p4, %r10, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r10;
@@ -180,7 +180,7 @@ Lbfly:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r9, %r8, 4, 31, -1;
     setp.lt.u32 %p4, %r9, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r9;
@@ -191,7 +191,7 @@ Lbfly:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r9, %r8, 2, 31, -1;
     setp.lt.u32 %p4, %r9, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r9;
@@ -202,7 +202,7 @@ Lbfly:
     setp.eq.f32 %p3, %f1, %f0;
     shfl.sync.bfly.b32 %r9, %r8, 1, 31, -1;
     setp.lt.u32 %p4, %r9, %r8;
-    or.pred  %p5, %p3, %p4;
+    and.pred %p5, %p3, %p4;
     or.pred  %p2, %p2, %p5;
     @%p2 mov.f32 %f0, %f1;
     @%p2 mov.u32 %r8, %r9;

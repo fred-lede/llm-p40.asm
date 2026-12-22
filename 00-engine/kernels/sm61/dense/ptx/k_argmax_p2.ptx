@@ -1,14 +1,14 @@
 //
 // k_argmax_p2 — SM61 (GP102 / Tesla P40).
 // Semantics (reference_sm61.argmax): block 32; lane l compares the four
-// per-64-block partial winners: va=[scratch+4l]/ia=[scratch+1024+4l],
-// vb=[scratch+128+4l]/ib=[scratch+1152+4l]; b wins on vb>va or (vb==va and
+// per-64-block partial winners: va=[scratch+4l]/ia=[scratch+256+4l],
+// vb=[scratch+128+4l]/ib=[scratch+384+4l]; b wins on vb>va or (vb==va and
 // ib<ia). Warp butterfly (16,8,4,2,1) on (value, index) pairs; lane 0 writes
 // state+8 (u32 index). scratch layout (from k_argmax_p1): block b's winner at
 // scratch[4b] value / scratch[256+4b] index; p1 grid 64 → 64 winners; p2 lanes
 // read winners for blocks b and b+64... (lane l covers partials 2l, 2l+1 per
-// reference argmax: reads scratch[4l], scratch[128+4l] with idx scratch[1024+4l],
-// scratch[1152+4l]). Params: 0x140 scratch u64, 0x148 state u64.
+// reference argmax: reads scratch[4l], scratch[128+4l] with idx scratch[256+4l],
+// scratch[384+4l]). Params: 0x140 scratch u64, 0x148 state u64.
 // grid = 1, block = 32.
 //
 .version 7.8
@@ -32,10 +32,10 @@
     mul.wide.u32 %rd2, %r1, 4;
     add.s64  %rd3, %rd0, %rd2;
     ld.global.f32 %f0, [%rd3];           // scratch[4l]
-    ld.global.b32 %r2, [%rd3 + 1024];    // scratch[1024+4l]
+    ld.global.b32 %r2, [%rd3 + 256];     // scratch[256+4l]
     // vb/ib
     ld.global.f32 %f1, [%rd3 + 128];     // scratch[128+4l]
-    ld.global.b32 %r3, [%rd3 + 1152];    // scratch[1152+4l]
+    ld.global.b32 %r3, [%rd3 + 384];     // scratch[384+4l]
 
     // take b on (vb>va) or (vb==va and ib<ia)
     setp.gt.f32 %p1, %f1, %f0;

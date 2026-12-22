@@ -149,8 +149,6 @@ Loloop:
     add.s64  %rd6, %rd0, %rd3;
     st.global.f32 [%rd6], %f3;
     add.u32  %r8, %r8, 256;
-    bra Loop2;
-Loop2:
     bra Loloop;
 Lodone:
     exit;

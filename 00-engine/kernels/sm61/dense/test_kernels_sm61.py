@@ -340,26 +340,30 @@ class GpuKernelTests(unittest.TestCase):
         ang = np.arange(max_seq * 64, dtype=np.float32) * 0.01
         cos, sin = np.ascontiguousarray(np.cos(ang).reshape(max_seq, 64)), \
             np.ascontiguousarray(np.sin(ang).reshape(max_seq, 64))
+        # gqa_recip is the kernel's 16.16 fixed-point reciprocal, as an int
+        # (same contract as test_fused_rel_1e5 / reference_sm37)
+        recip = -(-65536 // group)
         want, _, _ = ref.fused_qk_rope_gqa(q, k, v, qn, kn, kc, vc, cos, sin, pos,
-                                           np.float32(1.0 / group), group,
+                                           recip, group,
                                            np.float32(0.125), np.float32(1e-6),
                                            np.float32(1 / 128), True)
         out = np.zeros((n_heads, 128), np.float32)
         kc2, vc2 = kc.copy(), vc.copy()
+        # state[0] = scratch u32, state[1] (byte +4) = pos u32 (kernel ABI)
+        state = np.array([0, pos], np.uint32)
+        # 18-param ABI (0x140..0x1b0, struct <11QIIfffII): pos lives in state[1];
+        # kv_head_stride = bytes per kv head = max_seq * 128 * 4
         self.run_gpu_kernel("k_fused_qk_rope_gqa",
-                            [q.ctypes.data, k.ctypes.data, v.ctypes.data,
-                             qn.ctypes.data, kn.ctypes.data, kc2.ctypes.data,
-                             vc2.ctypes.data, cos.ctypes.data, sin.ctypes.data,
-                             out.ctypes.data, np.array([pos], np.uint64).ctypes.data,
-                             np.array([n_heads], np.uint32).ctypes.data,
-                             np.array([n_kv], np.uint32).ctypes.data,
-                             np.array([max_seq], np.uint32).ctypes.data,
-                             np.array([128], np.uint32).ctypes.data,
-                             np.array([group], np.uint32).ctypes.data,
-                             np.array([1.0 / group], np.float32).ctypes.data,
+                            [out.ctypes.data, q.ctypes.data, k.ctypes.data,
+                             v.ctypes.data, qn.ctypes.data, kn.ctypes.data,
+                             kc2.ctypes.data, vc2.ctypes.data,
+                             cos.ctypes.data, sin.ctypes.data, state.ctypes.data,
+                             np.array([max_seq * 128 * 4], np.uint32).ctypes.data,
+                             np.array([recip], np.uint32).ctypes.data,
                              np.array([0.125], np.float32).ctypes.data,
                              np.array([1e-6], np.float32).ctypes.data,
                              np.array([1 / 128], np.float32).ctypes.data,
+                             np.array([group], np.uint32).ctypes.data,
                              np.array([1], np.uint32).ctypes.data],
                             (n_heads, 1, 1), (512, 1, 1), 9856, out)
         self._compare(out, want, bitwise=False)
