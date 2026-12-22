@@ -63,6 +63,7 @@ extern gpu_fill_qmd_base
 extern gpu_dma_copy
 extern sys_print_hex64
 extern sys_write_str
+extern sys_exit_group
 
 extern sass_kernels_start
 extern sass_kernels_end
@@ -918,6 +919,55 @@ bake_decode_matvec:
     ret
 
 ; ----------------------------------------------------------------------------
+; C1a loud-failure guard: rsi = kernel VA (host .rodata VA, pre-VRAM-translation).
+; If rsi is any EXIT-only stub kernel, print a clear error and exit(1) —
+; never silently launch a stub and produce garbage. Safety net that stays in
+; place after the DP4A prefill rewiring (task-4 fix round): any future path
+; that bakes/patches a stub on a live route fails loudly instead.
+; Preserves every register except rax/flags on the non-stub path.
+; ----------------------------------------------------------------------------
+%macro STUBCHK 1
+    lea     rcx, [rel %1]
+    cmp     rax, rcx
+    je      .stub_hit
+%endmacro
+
+msg_stub_launch:
+    db "[ERR] SM61: refusing to launch EXIT-only stub kernel on a live host path", 10
+    db "      (hardware gate deferred - GR ctxgen blocker, see task-2-report.md)", 10, 0
+
+stub_guard:
+    push    rcx
+    push    rdx
+    push    rsi
+    mov     rax, rsi
+    STUBCHK k_rmsnorm_quant_q8_batch
+    STUBCHK k_quant_q8_batch
+    STUBCHK k_swiglu_quant_q8_batch
+    STUBCHK k_gemm_imma_q8_0
+    STUBCHK k_gemm_imma_64x128_q8_0
+    STUBCHK k_gemm_imma_16x16_sk4_q8_0
+    STUBCHK k_causal_gqa_hmma_batch
+    STUBCHK k_causal_gqa_hmma_batch_f16
+    STUBCHK k_causal_gqa_hmma_batch_outf16
+    STUBCHK k_causal_gqa_hmma_batch_f16_outf16
+    STUBCHK k_gemm_q8_0_hmma_sm70
+    STUBCHK k_gemm_q4_k_hmma_64x128   ; == k_gemm_q4_k_hmma_sm86 alias
+    STUBCHK k_gemm_q6_k_hmma_64x128   ; == k_gemm_q6_k_hmma_sm86 alias
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    ret
+.stub_hit:
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    lea     rdi, [rel msg_stub_launch]
+    call    sys_write_str
+    mov     edi, 1
+    call    sys_exit_group
+
+; ----------------------------------------------------------------------------
 ; Internal helper: bake_bp_gemm(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
 ; Uses globals: arg_stride, arg_add, arg_ldy, arg_qc.
 ; Bakes either Q8_0 IMMA GEMM or Q4_K/Q6_K HMMA GEMM and records dynamic patch!
@@ -983,6 +1033,7 @@ bake_bp_gemm:
     lea     rcx, [rel k_gemm_q6_k_hmma_sm86]
     cmp     eax, QCLASS_Q6K
     cmove   rsi, rcx
+    call    stub_guard                  ; C1a: never bake an EXIT stub
     mov     rdi, rbx
     mov     edx, 1                      ; grid_x patched to (B+63)>>6
     mov     rcx, 128
@@ -3526,6 +3577,7 @@ gpu_prefill_batch:
     lea     rax, [rel k_gemm_q6_k_hmma_sm86]
     cmp     word [r11 + bp_patch.flags], QCLASS_Q6K
     cmove   rsi, rax
+    call    stub_guard                  ; C1a: never re-patch to an EXIT stub
     mov     edx, [rsp + 84]
     mov     r8d, 0x4000
     mov     r9d, 0x00800017
