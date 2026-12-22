@@ -284,6 +284,20 @@ class ReferenceDecodeTests(unittest.TestCase):
         self.assertIn("PASSED", r.stdout)
 
 
+class PrefillGemmReferenceTests(unittest.TestCase):
+    """Task-4 fix-round C1b: run reference_prefill_sm61.py's own __main__
+    self-test as a subprocess (offline, no GPU needed). Covers the three
+    DP4A prefill GEMM references (Q8_0/Q4_K/Q6_K) against f64 truth."""
+
+    def test_reference_prefill_self_test(self):
+        import subprocess
+        r = subprocess.run([sys.executable, "-B",
+                            str(HERE / "reference_prefill_sm61.py")],
+                           capture_output=True, text=True, timeout=600)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        self.assertIn("ALL OK", r.stdout)
+
+
 class GpuKernelTests(unittest.TestCase):
     """Kernel SASS output vs reference_sm61.py on the GPU, per the brief's
     tolerance contract: bitwise for integer paths, <=1e-5 relative for
@@ -448,6 +462,87 @@ class GpuKernelTests(unittest.TestCase):
                              np.zeros(1, np.uint64).ctypes.data],
                             (n_heads, 1, 1), (512, 1, 1), 9856, out)
         self._compare(out, want, bitwise=False)
+
+    # ---- Task-4 fix-round C1b: DP4A prefill GEMMs (gated like the rest) ----
+
+    @staticmethod
+    def _gemm_params(W, X, B, M, K, stride, add_res, ldY, out):
+        return [out.ctypes.data, W.ctypes.data, X.ctypes.data,
+                np.zeros(1, np.uint64).ctypes.data,
+                np.array([M], np.uint32).ctypes.data,
+                np.array([K], np.uint32).ctypes.data,
+                np.array([stride], np.uint32).ctypes.data,
+                np.array([add_res], np.uint32).ctypes.data,
+                np.array([ldY], np.uint32).ctypes.data,
+                np.array([1], np.uint32).ctypes.data]
+
+    @unittest.skipUnless(GPU_OK, GATE_MSG)
+    def test_gpu_gemm_q8_0_dp4a(self):
+        import reference_prefill_sm61 as pf
+        rng = np.random.default_rng(211)
+        B, M, K = 4, 64, 128
+        n_blk = K // 32
+        stride = n_blk * 34
+        W = bytearray()
+        for m in range(M):
+            for blk in range(n_blk):
+                d = pf._rand_f16(rng, 1, 0.05, 0.5)[0]
+                W += np.array([d], np.float16).tobytes()
+                W += rng.integers(-128, 128, 32).astype(np.int8).tobytes()
+        W = np.frombuffer(bytes(W), np.uint8)
+        X = pf._pack_f16(pf._rand_f16(rng, B * K))
+        want = pf.ref_gemm_q8_0(W, X, B, M, K, stride, 0, 0)
+        out = np.zeros(B * M, np.float32)
+        self.run_gpu_kernel("k_gemm_q8_0_dp4a",
+                            self._gemm_params(W, X, B, M, K, stride, 0, 0, out),
+                            ((B + 63) // 64, (M + 63) // 64, 1), (256, 1, 1), 5376, out)
+        self._compare(out.reshape(B, M), want, bitwise=False)
+
+    @unittest.skipUnless(GPU_OK, GATE_MSG)
+    def test_gpu_gemm_q4_k_dp4a(self):
+        import reference_prefill_sm61 as pf
+        rng = np.random.default_rng(212)
+        B, M, K = 4, 100, 512          # M % 64 != 0: tail masking path
+        n_sb = K // 256
+        stride = n_sb * 144
+        W = bytearray()
+        for m in range(M):
+            for sb in range(n_sb):
+                W += np.array([pf._rand_f16(rng, 1, 0.02, 0.3)[0]], np.float16).tobytes()
+                W += np.array([pf._rand_f16(rng, 1, 0.01, 0.2)[0]], np.float16).tobytes()
+                W += rng.integers(0, 256, 12).astype(np.uint8).tobytes()
+                W += rng.integers(0, 256, 128).astype(np.uint8).tobytes()
+        W = np.frombuffer(bytes(W), np.uint8)
+        X = pf._pack_f16(pf._rand_f16(rng, B * K))
+        want = pf.ref_gemm_q4_k(W, X, B, M, K, stride, 0, 0)
+        out = np.zeros(B * M, np.float32)
+        self.run_gpu_kernel("k_gemm_q4_k_dp4a",
+                            self._gemm_params(W, X, B, M, K, stride, 0, 0, out),
+                            ((B + 63) // 64, (M + 63) // 64, 1), (256, 1, 1), 44800, out)
+        self._compare(out.reshape(B, M), want, bitwise=False)
+
+    @unittest.skipUnless(GPU_OK, GATE_MSG)
+    def test_gpu_gemm_q6_k_dp4a(self):
+        import reference_prefill_sm61 as pf
+        rng = np.random.default_rng(213)
+        B, M, K = 4, 64, 512
+        n_sb = K // 256
+        stride = n_sb * 210
+        W = bytearray()
+        for m in range(M):
+            for sb in range(n_sb):
+                W += rng.integers(0, 256, 128).astype(np.uint8).tobytes()   # ql
+                W += rng.integers(0, 256, 64).astype(np.uint8).tobytes()    # qh
+                W += rng.integers(-128, 128, 16).astype(np.int8).tobytes()  # int8 scales
+                W += np.array([pf._rand_f16(rng, 1, 0.02, 0.3)[0]], np.float16).tobytes()
+        W = np.frombuffer(bytes(W), np.uint8)
+        X = pf._pack_f16(pf._rand_f16(rng, B * K))
+        want = pf.ref_gemm_q6_k(W, X, B, M, K, stride, 0, 0)
+        out = np.zeros(B * M, np.float32)
+        self.run_gpu_kernel("k_gemm_q6_k_dp4a",
+                            self._gemm_params(W, X, B, M, K, stride, 0, 0, out),
+                            ((B + 63) // 64, (M + 63) // 64, 1), (256, 1, 1), 47104, out)
+        self._compare(out.reshape(B, M), want, bitwise=False)
 
 
 if __name__ == "__main__":

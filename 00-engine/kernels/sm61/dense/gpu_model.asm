@@ -20,6 +20,7 @@ extern k_matvec_q4_k, k_matvec_q4_k_4w, k_matvec_swiglu_q4_k
 extern k_matvec_q6_k, k_matvec_q6_k_4w
 extern k_gemm_q8_0_hmma_sm70, k_gemm_q4_k_hmma_sm86, k_gemm_q6_k_hmma_sm86
 extern k_gemm_q4_k_hmma_64x128, k_gemm_q6_k_hmma_64x128
+extern k_gemm_q8_0_dp4a, k_gemm_q4_k_dp4a, k_gemm_q6_k_dp4a
 extern k_swiglu_batch_outf16
 extern k_quant_q8_1_vec, k_rmsnorm_q8_1
 extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
@@ -970,7 +971,8 @@ stub_guard:
 ; ----------------------------------------------------------------------------
 ; Internal helper: bake_bp_gemm(rdi=slot, rsi=y_va, rdx=w_va, rcx=x_va, r8d=M, r9d=K)
 ; Uses globals: arg_stride, arg_add, arg_ldy, arg_qc.
-; Bakes either Q8_0 IMMA GEMM or Q4_K/Q6_K HMMA GEMM and records dynamic patch!
+; Bakes the DP4A GEMM for the layer's weight qclass (C1b) and records a
+; dynamic patch (grid_x/shmem per B, kernel VA).
 ; ----------------------------------------------------------------------------
 bake_bp_gemm:
     push    rbx
@@ -992,53 +994,31 @@ bake_bp_gemm:
 
     mov     eax, [rel arg_qc]
     jmp     .kquant
-
-    ; Q8_0 IMMA GEMM (placeholder 64x64; dynamically switched in gpu_prefill_batch)
-    mov     rdi, rbx
-    lea     rsi, [rel k_gemm_imma_q8_0]
-    mov     edx, 1
-    mov     rcx, 256
-    mov     r8d, 80
-    mov     r9d, 0x4800
-    call    alloc_qmd_slot
-    mov     [rdx + 0x140], r12
-    mov     [rdx + 0x148], r13
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x150], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x158], rax
-    mov     rax, [rbp + GMOD_VA_VRAM_STATE]
-    mov     [rdx + 0x160], rax
-    mov     [rdx + 0x168], r15d         ; M
-    mov     eax, [rsp]
-    mov     [rdx + 0x16c], eax          ; K
-    mov     eax, [rel arg_stride]
-    mov     [rdx + 0x170], eax
-    mov     eax, [rel arg_add]
-    mov     [rdx + 0x174], eax
-
-    mov     edi, [rsp + 8]
-    mov     esi, BP_PATCH_GEMM_Q8
-    xor     edx, edx
-    mov     ecx, r15d
-    mov     r8d, [rsp]
-    call    record_bp_patch
-    jmp     .done
+    ; (dead IMMA placeholder block removed - review M1; SM61 prefill GEMMs are
+    ;  DP4A-only, see .kquant below)
 
 .kquant:
-    lea     rsi, [rel k_gemm_q8_0_hmma_sm70]
-    lea     rcx, [rel k_gemm_q4_k_hmma_sm86]
+    ; C1b (task-4 fix round): the live prefill GEMM is the DP4A family.
+    ; Per-qclass launch config: block 256, 80 regs (ptxas: 75/78/79 used),
+    ; shmem = ptxas-reported static size (q8_0 0x1500, q4_k 0xAF00,
+    ; q6_k 0xB800).
+    lea     rsi, [rel k_gemm_q8_0_dp4a]
+    mov     r9d, 0x1500
+    lea     rcx, [rel k_gemm_q4_k_dp4a]
+    mov     r14d, 0xAF00
     cmp     eax, QCLASS_Q4K
     cmove   rsi, rcx
-    lea     rcx, [rel k_gemm_q6_k_hmma_sm86]
+    cmove   r9d, r14d
+    lea     rcx, [rel k_gemm_q6_k_dp4a]
+    mov     r14d, 0xB800
     cmp     eax, QCLASS_Q6K
     cmove   rsi, rcx
-    call    stub_guard                  ; C1a: never bake an EXIT stub
+    cmove   r9d, r14d
+    call    stub_guard                  ; C1a safety net: never bake a stub
     mov     rdi, rbx
     mov     edx, 1                      ; grid_x patched to (B+63)>>6
-    mov     rcx, 128
-    mov     r8d, 128
-    mov     r9d, 0x4000
+    mov     rcx, 256                    ; block_x
+    mov     r8d, 80                     ; regs
     call    alloc_qmd_slot              ; rax = qmd, rdx = cbuf0
     mov     ecx, r15d
     shr     ecx, 6                      ; static grid_y = M / 64 (swizzled!)
@@ -1046,7 +1026,7 @@ bake_bp_gemm:
     mov     [rdx + 0x140], r12          ; Y_va
     mov     [rdx + 0x148], r13          ; W_va
     mov     rax, [rel packed_f16_va]
-    mov     [rdx + 0x150], rax          ; X in HMMA B-fragment order
+    mov     [rdx + 0x150], rax          ; X = packed_f16 row-major [B_pad,K]
     mov     rax, [rbp + GMOD_VA_VRAM_STATE]
     mov     [rdx + 0x158], rax          ; state_va
     mov     [rdx + 0x160], r15d         ; M
@@ -1078,54 +1058,10 @@ bake_bp_gemm:
     ret
 
 ; ----------------------------------------------------------------------------
-; Internal helpers: bake_bp_rmsnorm_q8(rdi=slot, rsi=norm_w_va)
-;                   bake_bp_rmsnorm_f16(rdi=slot, rsi=norm_w_va)
+; Internal helpers: bake_bp_rmsnorm_f16(rdi=slot, rsi=norm_w_va)
+; (bake_bp_rmsnorm_q8 removed - review M1: its only caller, the pure-Q8_0 FFN
+;  block, was dead; SM61 prefill runs the f16/outf16 chain)
 ; ----------------------------------------------------------------------------
-bake_bp_rmsnorm_q8:
-    push    rbx
-    push    rbp
-    push    r12
-    push    r13
-    sub     rsp, 8                      ; 4 pushes + 8 + ret = 48 (16B aligned)
-    lea     rbx, [rel g_ctx]
-    lea     rbp, [rel g_gmod]
-    mov     r12, rdi
-    mov     r13, rsi
-    lea     rsi, [rel k_rmsnorm_quant_q8_batch]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 40
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x140], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x148], rax
-    mov     rax, [rbp + GMOD_VA_PX]
-    mov     [rdx + 0x150], rax
-    mov     [rdx + 0x158], r13
-    mov     rax, [rbp + GMOD_VA_VRAM_STATE]
-    mov     [rdx + 0x160], rax
-    mov     eax, [rbx + CTX_DIM]
-    mov     [rdx + 0x168], eax
-    mov     eax, [rbx + CTX_RMS_EPS]
-    mov     [rdx + 0x16c], eax
-    mov     eax, [rbp + GMOD_INV_DIM]
-    mov     [rdx + 0x170], eax
-    mov     rdi, r12
-    sub     rdi, [rel bp_slot_base]
-    mov     esi, BP_PATCH_GX_BPAD
-    xor     edx, edx
-    xor     ecx, ecx
-    xor     r8d, r8d
-    call    record_bp_patch
-    add     rsp, 8
-    pop     r13
-    pop     r12
-    pop     rbp
-    pop     rbx
-    ret
-
 bake_bp_rmsnorm_f16:
     push    rbx
     push    rbp
@@ -2806,68 +2742,8 @@ gpu_model_init:
     inc     qword [rsp + 168]
 
     jmp     .bp_ffn_kquant
-
-    ; Pure Q8_0 FFN (fused Gate+Up -> PGU[B, 2*H] -> k_swiglu_quant_q8_batch -> Down)
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rel li_post_norm]
-    call    bake_bp_rmsnorm_q8
-    inc     qword [rsp + 168]
-
-    mov     r8, [rbx + CTX_HIDDEN_DIM]
-    shl     r8, 1                       ; 2 * H
-    mov     eax, [rel li_str_gate]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 0
-    mov     dword [rel arg_ldy], 0
-    mov     dword [rel arg_qc], QCLASS_Q8
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_PGU]
-    mov     rdx, [rel li_w_gate]
-    mov     rcx, [rbp + GMOD_VA_PATT]
-    mov     r9d, [rbx + CTX_DIM]
-    call    bake_bp_gemm
-    inc     qword [rsp + 168]
-
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_swiglu_quant_q8_batch]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x140], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x148], rax
-    mov     rax, [rbp + GMOD_VA_PGU]
-    mov     [rdx + 0x150], rax
-    mov     rax, [rbp + GMOD_VA_VRAM_STATE]
-    mov     [rdx + 0x158], rax
-    mov     eax, [rbx + CTX_HIDDEN_DIM]
-    mov     [rdx + 0x160], eax
-    mov     rdi, [rsp + 168]
-    sub     rdi, [rel bp_slot_base]
-    mov     esi, BP_PATCH_GX_BPAD
-    xor     edx, edx
-    xor     ecx, ecx
-    xor     r8d, r8d
-    call    record_bp_patch
-    inc     qword [rsp + 168]
-
-    mov     eax, [rel li_str_down]
-    mov     [rel arg_stride], eax
-    mov     dword [rel arg_add], 1
-    mov     dword [rel arg_ldy], 0
-    mov     dword [rel arg_qc], QCLASS_Q8
-    mov     rdi, [rsp + 168]
-    mov     rsi, [rbp + GMOD_VA_PX]
-    mov     rdx, [rel li_w_down]
-    mov     rcx, [rbp + GMOD_VA_PGU]
-    mov     r8d, [rbx + CTX_DIM]
-    mov     r9d, [rbx + CTX_HIDDEN_DIM]
-    call    bake_bp_gemm
-    inc     qword [rsp + 168]
-    jmp     .bp_ffn_done
+    ; (dead Pure-Q8_0 FFN block removed - review M1; Q8_0 quantizer kernels are
+    ;  EXIT stubs on SM61 and this path was unreachable behind the jmp above)
 
 .bp_ffn_kquant:
     mov     rdi, [rsp + 168]
@@ -2974,31 +2850,8 @@ gpu_model_init:
     call    record_bp_patch
     inc     qword [rsp + 168]
     jmp     .bp_down_gemm
-    mov     rdi, [rsp + 168]
-    lea     rsi, [rel k_quant_q8_batch]
-    mov     rdx, 64
-    mov     rcx, 256
-    mov     r8d, 32
-    mov     r9d, 0x400
-    call    alloc_qmd_slot
-    mov     rax, [rbp + GMOD_VA_PX_Q8]
-    mov     [rdx + 0x140], rax
-    mov     rax, [rbp + GMOD_VA_PX_SC]
-    mov     [rdx + 0x148], rax
-    mov     rax, [rbp + GMOD_VA_PGU]
-    mov     [rdx + 0x150], rax
-    mov     rax, [rbp + GMOD_VA_VRAM_STATE]
-    mov     [rdx + 0x158], rax
-    mov     eax, [rbx + CTX_HIDDEN_DIM]
-    mov     [rdx + 0x160], eax
-    mov     rdi, [rsp + 168]
-    sub     rdi, [rel bp_slot_base]
-    mov     esi, BP_PATCH_GX_BPAD
-    xor     edx, edx
-    xor     ecx, ecx
-    xor     r8d, r8d
-    call    record_bp_patch
-    inc     qword [rsp + 168]
+    ; (dead k_quant_q8_batch bake removed - review M1; kernel is an EXIT stub
+    ;  on SM61 and this path was unreachable behind the jmp above)
 
 .bp_down_gemm:
     mov     eax, [rel li_str_down]
@@ -3412,27 +3265,8 @@ gpu_prefill_batch:
     jmp     .serial_shape
 .batch_shapes:
     ; Precompute kernel VRAM VAs once per call
-    lea     rdi, [rel k_gemm_imma_q8_0]
-    call    get_kernel_va
-    mov     [rsp + 0], rax              ; va_64
-    lea     rdi, [rel k_gemm_imma_16x16_sk4_q8_0]
-    call    get_kernel_va
-    mov     [rsp + 8], rax              ; va_16sk4
-    lea     rdi, [rel k_gemm_imma_64x128_q8_0]
-    call    get_kernel_va
-    mov     [rsp + 16], rax             ; va_64x128
-    lea     rdi, [rel k_causal_gqa_batch]
-    lea     rax, [rel k_causal_gqa_batch_f16]
-    cmp     dword [kv_fp16], 0
-    cmovne  rdi, rax
-    call    get_kernel_va
-    mov     [rsp + 24], rax             ; va_gqa_q8_fp32
-    lea     rdi, [rel k_causal_gqa_hmma_batch]
-    lea     rax, [rel k_causal_gqa_hmma_batch_f16]
-    cmp     dword [kv_fp16], 0
-    cmovne  rdi, rax
-    call    get_kernel_va
-    mov     [rsp + 32], rax             ; va_gqa_q8_hmma
+    ; (dead IMMA va_64/va_16sk4/va_64x128 + q8-out GQA VAs removed - review M1;
+    ;  only the outf16 GQA pair below is consumed by .p_gqa_f16)
     lea     rdi, [rel k_causal_gqa_batch_outf16]
     lea     rax, [rel k_causal_gqa_batch_f16_outf16]
     cmp     dword [kv_fp16], 0
@@ -3546,10 +3380,7 @@ gpu_prefill_batch:
     je      .p_gx_b
     cmp     eax, BP_PATCH_GEMM_KQUANT
     je      .p_gemm_kq
-    cmp     eax, BP_PATCH_GEMM_Q8
-    je      .p_gemm_q8
-    cmp     eax, BP_PATCH_GQA_Q8
-    je      .p_gqa_q8
+    ; (BP_PATCH_GEMM_Q8/GQA_Q8 arms removed - review M1: kinds never recorded)
     cmp     eax, BP_PATCH_GQA_F16
     je      .p_gqa_f16
     jmp     .p_next
@@ -3570,99 +3401,38 @@ gpu_prefill_batch:
     jmp     .p_next
 
 .p_gemm_kq:
-    lea     rsi, [rel k_gemm_q8_0_hmma_sm70]
-    lea     rax, [rel k_gemm_q4_k_hmma_sm86]
+    ; C1b: re-patch to the DP4A GEMM for the bake-time qclass. Launch config
+    ; must match bake_bp_gemm .kquant: block 256 (dw18 block field 0x0100),
+    ; 80 regs (r10d reg-count field 0x50), per-qclass static shmem.
+    ; NB: r14 is live here (cur_start_pos) - rax is the only scratch.
+    lea     rsi, [rel k_gemm_q8_0_dp4a]
+    lea     rax, [rel k_gemm_q4_k_dp4a]
     cmp     word [r11 + bp_patch.flags], QCLASS_Q4K
     cmove   rsi, rax
-    lea     rax, [rel k_gemm_q6_k_hmma_sm86]
+    lea     rax, [rel k_gemm_q6_k_dp4a]
     cmp     word [r11 + bp_patch.flags], QCLASS_Q6K
     cmove   rsi, rax
-    call    stub_guard                  ; C1a: never re-patch to an EXIT stub
+    mov     r8d, 0x1500
+    mov     eax, 0xAF00
+    cmp     word [r11 + bp_patch.flags], QCLASS_Q4K
+    cmove   r8d, eax
+    mov     eax, 0xB800
+    cmp     word [r11 + bp_patch.flags], QCLASS_Q6K
+    cmove   r8d, eax
+    call    stub_guard                  ; C1a safety net: never re-patch to a stub
     mov     edx, [rsp + 84]
-    mov     r8d, 0x4000
-    mov     r9d, 0x00800017
+    mov     r9d, 0x01000017             ; dw18: block_x 256 | QMD version
     lea     rax, [rel sass_kernels_start]
     sub     rsi, rax
     add     rsi, [rbx + GMOD_VRAM_CODE]
     mov     ecx, [r11 + bp_patch.m_dim]
     shr     ecx, 6
-    mov     r10d, 0x00008001
+    mov     r10d, 0x00005001            ; 80 regs | CBUF0_VALID
     call    patch_qmd_kernel
     jmp     .p_next
 
-.p_gemm_q8:
-    ; Unified Q8_0 IMMA tile selector:
-    ;   B <= 32, or (M <= 1024 && B <= 192): 16x16_sk4
-    ;   B > 64 && (M/64)*(B_pad/128) >= 40: 64x128
-    ;   otherwise: 64x64
-    mov     eax, [r11 + bp_patch.m_dim]
-    mov     rdx, [rsp + 56]             ; B
-    cmp     rdx, 32
-    jbe     .pg8_16
-    cmp     eax, 1024
-    ja      .pg8_chk128
-    cmp     rdx, 192
-    jbe     .pg8_16
-.pg8_chk128:
-    cmp     rdx, 64
-    jbe     .pg8_64
-    mov     ecx, eax
-    shr     ecx, 6                      ; M / 64
-    imul    ecx, [rsp + 72]             ; * bn_128
-    cmp     ecx, 40
-    jae     .pg8_128
-.pg8_64:
-    mov     rsi, [rsp + 0]              ; va_64
-    mov     edx, [rsp + 68]             ; gx = bn_64
-    mov     ecx, eax
-    shr     ecx, 6                      ; gy = M / 64
-    mov     r8d, 0x4800
-    mov     r9d, 0x01000017
-    mov     r10d, 0x00005001
-    call    patch_qmd_kernel
-    jmp     .p_next
-.pg8_128:
-    mov     rsi, [rsp + 16]             ; va_64x128
-    mov     edx, [rsp + 72]             ; gx = bn_128
-    mov     ecx, eax
-    shr     ecx, 6                      ; gy = M / 64
-    mov     r8d, 0x7800
-    mov     r9d, 0x01000017
-    mov     r10d, 0x00008001
-    call    patch_qmd_kernel
-    jmp     .p_next
-.pg8_16:
-    mov     rsi, [rsp + 8]              ; va_16sk4
-    mov     edx, eax
-    shr     edx, 4                      ; gx = M / 16
-    mov     ecx, [rsp + 76]             ; gy = gy_16
-    mov     r8d, 0x2400
-    mov     r9d, 0x00800017
-    mov     r10d, 0x00004001
-    call    patch_qmd_kernel
-    jmp     .p_next
-
-.p_gqa_q8:
-    mov     rdx, [rsp + 56]
-    cmp     rdx, 32
-    ja      .pgqa_q8_hmma
-    mov     rsi, [rsp + 24]             ; va_gqa_q8_fp32
-    mov     edx, [rsp + 100]            ; gx_gqa
-    mov     ecx, [rsp + 80]             ; gy_gqa
-    mov     r8d, 0x4000
-    mov     r9d, 0x01000017
-    mov     r10d, 0x00004001
-    call    patch_qmd_kernel
-    jmp     .p_next
-.pgqa_q8_hmma:
-    mov     rsi, [rsp + 32]             ; va_gqa_q8_hmma
-    mov     edx, [rsp + 100]
-    mov     ecx, [rsp + 76]             ; gy_16
-    mov     r8d, 0x4000
-    mov     r9d, 0x00400017
-    mov     r10d, 0x00008001
-    call    patch_qmd_kernel
-    jmp     .p_next
+; (.p_gemm_q8 IMMA tile selector + .p_gqa_q8 removed - review M1: dead arms,
+;  their kinds are never recorded and the IMMA/Q8-quant kernels are EXIT stubs)
 
 .p_gqa_f16:
     cmp     dword [rel kv_fp16], 0

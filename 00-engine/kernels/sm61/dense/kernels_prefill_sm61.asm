@@ -7,10 +7,11 @@
 ; ptxas -arch=sm_61 -O0 -> .text.* extract -> sass_prefill_sm61.inc macros;
 ; nvdisasm --print-instruction-encoding auto-arch: 0 errors each).
 ;
-; Stubs: the 15 symbols sm70 ships as STUB_SM70_UNUSED / HMMA-only GEMMs
-; (Pascal has no HMMA; prefill GEMM is out of decode scope - RESEARCH.md §5).
-; Each stub is the oracle ret-only stream (ctrl/MOV R1/NOPs/ctrl/NOP/EXIT/
-; BRA-self), padded to 256 B with verified NOP words.
+; Stubs: the EXIT-only oracle streams for the IMMA/HMMA GEMM family, the
+; Q8_0 quantizer trio, and the HMMA-only GQA variants (Pascal has no HMMA;
+; these stay unlaunchable). The LIVE prefill GEMM path is the DP4A family
+; below (task-4 fix round C1b): k_gemm_{q8_0,q4_k,q6_k}_dp4a, baked by
+; gpu_model.asm .kquant/.p_gemm_kq for Qwen3-4B Q4_K_M and friends.
 ; ============================================================================
 
 %include "sass_prefill_sm61.inc"
@@ -41,6 +42,9 @@ global k_causal_gqa_batch
 global k_causal_gqa_batch_f16
 global k_causal_gqa_batch_outf16
 global k_causal_gqa_batch_f16_outf16
+global k_gemm_q8_0_dp4a
+global k_gemm_q4_k_dp4a
+global k_gemm_q6_k_dp4a
 
 ; --- stubs (unused-in-sm70 + HMMA-only; dispatch never reaches them) --------
 global k_rmsnorm_quant_q8_batch
@@ -127,6 +131,24 @@ k_causal_gqa_batch_outf16:
 align 256
 k_causal_gqa_batch_f16_outf16:
     K_CAUSAL_GQA_BATCH_F16_OUTF16_SASS
+    S_PAD_256_SM61
+
+; --- DP4A prefill GEMMs (task-4 fix round C1b: the live Qwen3-4B Q4_K_M
+; prefill path; X = packed_f16 row-major [B_pad,K], quantized in-kernel per
+; the Q8_1 contract; grid (ceil(B_pad/64), ceil(M/64)), block 256) ---------
+align 256
+k_gemm_q8_0_dp4a:
+    K_GEMM_Q8_0_DP4A_SASS
+    S_PAD_256_SM61
+
+align 256
+k_gemm_q4_k_dp4a:
+    K_GEMM_Q4_K_DP4A_SASS
+    S_PAD_256_SM61
+
+align 256
+k_gemm_q6_k_dp4a:
+    K_GEMM_Q6_K_DP4A_SASS
     S_PAD_256_SM61
 
 ; --- stub kernels: EXIT-only oracle streams ---------------------------------
