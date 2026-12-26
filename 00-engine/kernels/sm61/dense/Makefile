@@ -8,9 +8,10 @@
 NASM      := nasm
 LD        := ld
 BASE      := ../../sm86/dense
+SM70      := ../../sm70/dense
 SHARED    := ../../../../shared
 BUILD     := build
-NASMFLAGS := -Werror -f elf64 -I. -Iq4k -I$(BASE) -I../../../runtime/http-server -I$(SHARED)
+NASMFLAGS := -Werror -f elf64 -I. -Iq4k -I$(BASE) -I$(SM70) -I../../../runtime/http-server -I$(SHARED)
 LDFLAGS   := -static -nostdlib --gc-sections -s -z noexecstack
 
 OBJS := \
@@ -32,8 +33,8 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm.asm nvrm_consts.inc | $(BUILD)
-	$(NASM) $(NASMFLAGS) -o $@ $<
+$(BUILD)/nvrm.o: nvrm_theirs.asm nvrm_consts_sm61.inc $(SM70)/nvrm_consts_theirs.inc $(SM70)/nvrm_defs.inc $(SM70)/nvrm_rm.inc $(SM70)/nvrm_card.inc $(SM70)/nvrm_dma.inc $(BASE)/nvrm_print.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -I$(SM70) -o $@ nvrm_theirs.asm
 
 $(BUILD)/sampling.o: $(BASE)/sampling.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
@@ -56,7 +57,7 @@ $(BUILD)/gguf_loader.o: $(BASE)/gguf_loader.asm $(BASE)/gguf_consts.inc $(SHARED
 $(BUILD)/tokenizer_gguf.o: $(BASE)/tokenizer_gguf.asm $(BASE)/pretokenizer.inc $(BASE)/unicode_categories.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
-$(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/gguf_consts.inc nvrm_consts.inc $(SHARED)/constants.inc | $(BUILD)
+$(BUILD)/gpu_model.o: gpu_model.asm $(BASE)/gguf_consts.inc nvrm_consts_sm61.inc $(SM70)/nvrm_consts_theirs.inc $(SHARED)/constants.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/main.o: main.asm $(BASE)/chat_io.inc $(BASE)/serve_abi.inc $(SHARED)/constants.inc | $(BUILD)
@@ -78,7 +79,7 @@ $(BUILD)/asm-llm-gpu: $(OBJS)
 	$(LD) $(LDFLAGS) -o $@ $(OBJS)
 	ls -lh $@
 
-$(BUILD)/test_hello.o: test_hello.asm sass_sm61.inc nvrm_consts.inc | $(BUILD)
+$(BUILD)/test_hello.o: test_hello.asm sass_sm61.inc nvrm_consts_sm61.inc $(SM70)/nvrm_consts_theirs.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ test_hello.asm
 
 $(BUILD)/test_hello: $(BUILD)/test_hello.o $(BUILD)/nvrm.o

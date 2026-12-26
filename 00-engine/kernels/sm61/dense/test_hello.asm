@@ -8,7 +8,9 @@
 ; PROGRAM_OFFSET (dw8/9/10), CB0 param window, RELEASE0 semaphore.
 ; ============================================================================
 
-%include "nvrm_consts.inc"
+%include "nvrm_consts_theirs.inc"
+%include "nvrm_consts_sm61.inc"
+%include "nvrm_defs.inc"
 %include "sass_sm61.inc"
 
 extern g_gpu
@@ -116,7 +118,7 @@ _start:
     mov     r9d, 0x400                  ; shmem (unused; clamped to min)
     call    gpu_fill_qmd_base
     ; grid (1,1,1) is the fill default (dw12=1, dw13=1)
-    mov     dword [r13 + 18*4], (128 << 16) | QMD_VERSION_V01_07   ; block_x=128
+    mov     dword [r13 + 18*4], (128 << 16) | QMD_VERSION_V02_01   ; block_x=128
     ; Args at ptxas-assigned param offsets: p0 u64 out @0x140, p1 u32 base @0x148
     mov     [r13 + 0x100 + 0x140], r14
     mov     dword [r13 + 0x100 + 0x148], 0x1000
@@ -136,19 +138,19 @@ _start:
     ; 7. Compute pushbuffer at r13+0x1000 (Pascal NVC0C0 methods, §1)
     lea     r8, [r13 + 0x1000]
     xor     ecx, ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_INV_ALL_CACHES_VAL
+    mov     dword [r8 + rcx*4], NVC3C0_INV_ALL_CACHES_VAL
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_SEND_PCAS_A, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
     inc     ecx
     mov     rax, r13
     shr     rax, 8
     mov     [r8 + rcx*4], eax
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_SEND_SIGNALING_PCAS_B, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_PCAS_INVALIDATE_SCHEDULE
+    mov     dword [r8 + rcx*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
     inc     ecx
 
     lea     rdi, [rel msg_launch]

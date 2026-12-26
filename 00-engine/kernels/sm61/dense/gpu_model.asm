@@ -25,16 +25,17 @@ extern k_swiglu_batch_outf16
 extern k_quant_q8_1_vec, k_rmsnorm_q8_1
 extern k_matvec_q4_k_q8_1, k_matvec_q4_k_q8_1_4w, k_matvec_swiglu_q4_k_q8_1
 extern k_matvec_q6_k_q8_1, k_matvec_q6_k_q8_1_4w
-%include "nvrm_consts.inc"
+%include "nvrm_consts_theirs.inc"
+%include "nvrm_consts_sm61.inc"
 
-; --- Local defines missing from sm61/dense/nvrm_consts.inc (task-4 step 3) ---
-; DEP0 control dword on V01_07 is dw6 (QMD_DEP0_PTR_OFF from the include is dw5).
-%define QMD_DEP0_CTRL_OFF   (6*4)
-; SKED cache-invalidate method: not listed for NVC0C0 in sm61 nvrm_consts.inc,
-; but the offset is stable across compute classes (NVC3C0/NVC7C0 both 0x0298:
-; sm70/dense/nvrm_consts.inc:302, sm86/dense/nvrm_consts.inc:321). Defined here
-; rather than editing the shared include; hardware-verify on P40.
-%define NVC0C0_INVALIDATE_SKED_CACHES 0x0298
+; --- Local defines kept from our old nvrm_consts.inc (not in the vendored set) ---
+; Channel-semaphore release payload bits (clc06f.h); used by the flush pushbuf.
+%define SEMOP_RELEASE              0x00000002
+%define SEMD_RELEASE_SIZE_4BYTE    (1 << 24)
+%define SEMD_RELEASE_WFI_DIS       (1 << 20)
+%define NVC06F_SEMAPHOREB          0x0014
+%define NVC06F_SEMAPHOREC          0x0018
+%define NVC06F_SEMAPHORED          0x001c
 
 %define GPU_ALLOC_SYSMEM    1
 %define GPU_ALLOC_CPU       2
@@ -361,18 +362,18 @@ get_kernel_va:
 ; ----------------------------------------------------------------------------
 ; Internal helper: patch_qmd_kernel(rdi = qmd_ptr, rsi = prog_va, edx = grid_x,
 ;                                   ecx = grid_y, r8d = shmem(dw17[17:0]),
-;                                   r9d = dw18 pre-encoded (block_x<<16)|V01_07,
+;                                   r9d = dw18 pre-encoded (block_x<<16)|version,
 ;                                   r10d = CBUF0_VALID(bit0) | regs<<8)
-; Dynamically patches kernel VA, prefetch, grid_x/y, shmem, block_x & regs in a
-; packed batched-prefill QMD (Pascal V01_07 layout). Preserves all regs except rax!
+; Dynamically patches kernel VA, grid_x/y, shmem, block_x & regs in a
+; packed batched-prefill QMD (Pascal v02_01 layout: dw8=PROGRAM_OFFSET,
+; dw30=regs<<24, dw31=QMD_CRS_SIZE, dw20=CONSTANT_BUFFER_VALID). Preserves
+; all regs except rax!
 ; ----------------------------------------------------------------------------
 patch_qmd_kernel:
-    mov     [rdi + QMD_CIRCQ_ADDR_LO_OFF], esi
     mov     rax, rsi
-    shr     rax, 32
-    and     eax, 0xff
-    mov     [rdi + QMD_CIRCQ_ADDR_HI_OFF], eax
-    mov     dword [rdi + QMD_SASS_OFF], (QMD_SASS_SM61 << 24)
+    mov     r11, PROGRAM_REGION
+    sub     rax, r11                      ; dw8 = PROGRAM_OFFSET (prog_va - GPU_LOW_VA_BASE)
+    mov     [rdi + 8*4], eax
     mov     eax, r10d
     shr     eax, 8
     and     eax, 0x1ff
@@ -381,13 +382,16 @@ patch_qmd_kernel:
     mov     eax, 255
 .pqk_r8:
     shl     eax, 24
-    mov     [rdi + QMD_REG_COUNT_OFF], eax
+    mov     [rdi + 30*4], eax             ; dw30 = REGISTER_COUNT
+    mov     dword [rdi + 31*4], QMD_CRS_SIZE
     mov     [rdi + 12*4], edx
     mov     [rdi + 13*4], ecx
     mov     [rdi + 17*4], r8d
-    mov     [rdi + 18*4], r9d
-    and     r10d, 1                       ; CBUF0_VALID only; L1_CONFIGURATION stays default
-    mov     [rdi + 20*4], r10d
+    mov     eax, r9d
+    and     eax, 0xffff0000               ; keep block_x, replace version byte
+    or      eax, QMD_VERSION_V02_01
+    mov     [rdi + 18*4], eax
+    mov     dword [rdi + 20*4], 1         ; CONSTANT_BUFFER_VALID(0)
     ret
 
 ; ----------------------------------------------------------------------------
@@ -433,11 +437,11 @@ alloc_qmd_slot:
     mov     r9d, r15d
     call    gpu_fill_qmd_base
 
-    ; Set grid_x (dw12) and block_x (dw18[31:16] | QMD_VERSION_V01_07)
+    ; Set grid_x (dw12) and block_x (dw18[31:16] | QMD_VERSION_V02_01)
     mov     [rbx + 12*4], r12d
     mov     eax, r13d
     shl     eax, 16
-    or      eax, QMD_VERSION_V01_07
+    or      eax, QMD_VERSION_V02_01
     mov     [rbx + 18*4], eax
 
     ; Pascal: no SMEM-carveout bits to patch. gpu_fill_qmd_base already wrote
@@ -538,13 +542,13 @@ bake_packed_chain:
     mov     rax, rdi                    ; child_va
     shr     rax, 8
     mov     [rdi - QMD_SIZE + QMD_DEP0_PTR_OFF], eax
-    and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW6_DEP_LINK
-    and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW6_REL0_EN
-    or      dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], QMD_DW6_DEP_LINK
+    and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW4_DEP_LINK
+    and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW4_REL0_EN
+    or      dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], QMD_DW4_DEP_LINK
     jmp     .lp
 .tail:
-    and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW6_DEP_LINK
-    or      dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], QMD_DW6_REL0_EN
+    and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW4_DEP_LINK
+    or      dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], QMD_DW4_REL0_EN
     mov     [rdi - QMD_SIZE + QMD_REL0_ADDR_LO_OFF], r8d
     mov     rax, r8
     shr     rax, 32
@@ -563,26 +567,26 @@ bake_packed_chain:
 
 ; ----------------------------------------------------------------------------
 ; Relocate a QMD chain + cbuf0 descriptors from sysmem into low-VA VRAM
-; Relocates CBUF0 VA (dw29 lo / dw30[7:0] hi) and DEPENDENT_QMD0 ptr (dw5) by +delta
+; Relocates CBUF0 VA (dw32 lo / dw33[7:0] hi) and DEPENDENT_QMD0 ptr (dw15) by +delta
 ; so all decode QMDs and CBUF0s execute directly out of VRAM (0 PCIe fetch!).
 ; ----------------------------------------------------------------------------
 relocate_chain_to_vram:
     test    edx, edx
     jz      .rel_done
 .rel_lp:
-    mov     eax, [rdi + QMD_CB0_ADDR_LO_OFF]
-    mov     r8d, [rdi + QMD_CB0_ADDR_HI_OFF]
+    mov     eax, [rdi + 32*4]           ; dw32: CONSTANT_BUFFER 0 (low)
+    mov     r8d, [rdi + 33*4]           ; dw33: CONSTANT_BUFFER 0 (high)
     mov     r9d, r8d
     and     r9d, 0xff
     shl     r9, 32
     or      rax, r9
     add     rax, rcx
-    mov     [rdi + QMD_CB0_ADDR_LO_OFF], eax
+    mov     [rdi + 32*4], eax
     shr     rax, 32
     and     eax, 0xff
-    and     r8d, ~0xff                  ; preserve dw30[31:15] CB0 size
+    and     r8d, ~0xff                  ; preserve dw33[31:8] CB0 size/flags
     or      r8d, eax
-    mov     [rdi + QMD_CB0_ADDR_HI_OFF], r8d
+    mov     [rdi + 33*4], r8d
     dec     edx
     jz      .rel_done
     lea     rax, [rdi + QMD_SIZE]
@@ -601,19 +605,19 @@ build_pushbuf:
 
     xor     ecx, ecx
     ; 1. Invalidate L1 global data cache once so kernels see fresh CPU-written state.{tok,pos}
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_INV_GLOBAL_DATA_VAL
+    mov     dword [r8 + rcx*4], NVC3C0_INV_GLOBAL_DATA_VAL
     inc     ecx
 
     ; 2. ONE root PCAS launch -> DEP_LINK chains all decode QMDs autonomously!
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_SEND_PCAS_A, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
     inc     ecx
     mov     [r8 + rcx*4], eax
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_SEND_SIGNALING_PCAS_B, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_PCAS_INVALIDATE_SCHEDULE
+    mov     dword [r8 + rcx*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
     inc     ecx
 
     mov     eax, ecx                    ; 6 dwords (24 bytes!)
@@ -630,21 +634,21 @@ build_pushbuf_sked:
     shr     rax, 8
 
     xor     ecx, ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_INV_GLOBAL_DATA_VAL
+    mov     dword [r8 + rcx*4], NVC3C0_INV_GLOBAL_DATA_VAL
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_INVALIDATE_SKED_CACHES, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INVALIDATE_SKED_CACHES, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], 0
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_SEND_PCAS_A, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
     inc     ecx
     mov     [r8 + rcx*4], eax
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_SEND_SIGNALING_PCAS_B, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_PCAS_INVALIDATE_SCHEDULE
+    mov     dword [r8 + rcx*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
     inc     ecx
     mov     eax, ecx                    ; 8 dwords (32 bytes!)
     ret
@@ -3159,11 +3163,11 @@ gpu_model_init:
     inc     qword [rbp + GMOD_SEQ_COUNTER]
     mov     r10, [rbp + GMOD_SEQ_COUNTER]
     xor     ecx, ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_INVALIDATE_SHADER_CACHES_NO_WFI, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVC0C0_INV_ALL_CACHES_VAL
+    mov     dword [r8 + rcx*4], NVC3C0_INV_ALL_CACHES_VAL
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(1, NVC0C0_WAIT_FOR_IDLE, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_WAIT_FOR_IDLE, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], 0
     inc     ecx
@@ -3172,7 +3176,7 @@ gpu_model_init:
     mov     rax, r9
     shr     rax, 32
     and     eax, 0xff
-    mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHOREA, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC06F_SEMAPHOREA, 1)
     inc     ecx
     mov     [r8 + rcx*4], eax
     inc     ecx
@@ -3181,15 +3185,15 @@ gpu_model_init:
                                        ; word bits [31:2] hold addr[31:2] → word = sem_lo & ~3
                                        ; (UVM uvm_maxwell_host.c:194-200 READ/HWVALUE roundtrip).
                                        ; >>2 landed the release at ~addr/4 → silent timeout, no Xid
-    mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHOREB, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC06F_SEMAPHOREB, 1)
     inc     ecx
     mov     [r8 + rcx*4], eax
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHOREC, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC06F_SEMAPHOREC, 1)
     inc     ecx
     mov     [r8 + rcx*4], r10d          ; payload (32-bit)
     inc     ecx
-    mov     dword [r8 + rcx*4], NVM_HDR61(0, NVC06F_SEMAPHORED, 1)
+    mov     dword [r8 + rcx*4], NVM_HDR(0, NVC06F_SEMAPHORED, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], SEMOP_RELEASE | SEMD_RELEASE_SIZE_4BYTE | SEMD_RELEASE_WFI_DIS
     inc     ecx
