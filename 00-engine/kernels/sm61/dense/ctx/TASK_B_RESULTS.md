@@ -1,9 +1,10 @@
-# Task B 硬體驗證結果 — 候選 1、2、3（GPU0 only）
+# Task B 硬體驗證結果 — 候選 1、2、3、4（GPU0 only）
 
-> 日期：2026-12-26。只做候選 1、2、3，未做候選 4、5。
+> 日期：2026-12-26。只做候選 1、2、3、4，未做候選 5。
 > GPU0 gate：`nvidia-smi` index 0 free = 22454 MiB（≥10 GB ✓）；GPU1 未碰。
 > 備份：`/tmp/opencode/nvrm.asm.taskB.bak`、`/tmp/opencode/nvrm_consts.inc.taskB.bak`；
-> 候選 3 備份：`/tmp/opencode/nvrm.asm.taskB3.bak`、`/tmp/opencode/nvrm_consts.inc.taskB3.bak`。
+> 候選 3 備份：`/tmp/opencode/nvrm.asm.taskB3.bak`、`/tmp/opencode/nvrm_consts.inc.taskB3.bak`；
+> 候選 4 備份：`/tmp/opencode/nvrm.asm.taskB4.bak`、`/tmp/opencode/nvrm_consts.inc.taskB4.bak`。
 > 判定：`journalctl -k` 為 Xid 唯一真相；成功需無 Xid 13 且 `make test-hello` dispatch 通過。
 
 ## Baseline（未改動）
@@ -54,8 +55,24 @@
 - 處置：立即 `git checkout` 回滾 `nvrm.asm` / `nvrm_consts.inc` 到 HEAD；
   回滾後 `make audit` 通過（exit 0，`PROVENANCE OK` 51/51）。
 
+## 候選 4：Non-NULL `NV_GR_ALLOCATION_PARAMETERS` 附加 `0xC1C0`
+
+- 檢查：`nvrm.asm` 0xC1C0 附加原傳 `edx=0, ecx=0`（NULL/0）；本機驅動頭檔
+  （`/usr/src/nvidia-580.196.07`）與 sm86 參考均無 `NV_GR_ALLOCATION_PARAMETERS`
+  結構定義。假設（記錄）：依 README 記載 libcuda 傳 all-zero 16-byte blob，
+  寫入最小合法結構：專用 `g_gr_alloc_params` 16 B 全零，`paramsSize=16`。
+- 嘗試（僅 1 次）：`nvrm_consts.inc` 新增 `NVGRALLOC_SIZE 16`；`nvrm.asm` 0xC1C0
+  附加前 `zero_mem` 清零 16 B 並傳入其指標（保留 channel handle 跨 `zero_mem`）。
+- 結果：**失敗**。`make test-hello` 仍 `gpu_init ok` 後
+  `[ERR] GPU wait timeout (3s)!` / `TIMEOUT, sem=0x0000000000000000`，exit 99；
+  `journalctl -k` 新增 Xid 13（16:35:39，`Class 0x1011 Subchannel 0x1 Mismatch` /
+  `channel 0x00000020, Class 0000c197`；Xid 行數 349 → 353）。
+- 處置：立即 `git checkout` 回滾 `nvrm.asm` / `nvrm_consts.inc` 到 HEAD
+  （0xC1C0 恢復 `edx=0, ecx=0`，`NVGRALLOC_SIZE` / `g_gr_alloc_params` 已移除）；
+  回滾後 `make audit` 通過（exit 0，`PROVENANCE OK` 51/51）。
+
 ## 結論
 
-- 候選 1、2、3 皆未消除 Xid 13、未讓 dispatch 通過；已回滾到 HEAD。
+- 候選 1、2、3、4 皆未消除 Xid 13、未讓 dispatch 通過；已回滾到 HEAD。
 - 回滾後 `make audit` 通過（exit 0，`PROVENANCE OK` 51/51）。
-- 候選 4、5 未嘗試（依指示）。
+- 候選 5 未嘗試（依指示）。
