@@ -381,3 +381,4 @@
 ; Distinct negative error code for GPU wait timeouts / poisoned channels
 ; (-ETIMEDOUT, distinct from -1 invalid-argument / bounds errors).
 %define GPU_ERR_TIMEOUT         -110
+%include "ctx/ctx_consts.inc"
