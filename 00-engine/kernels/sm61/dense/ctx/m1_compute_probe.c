@@ -57,6 +57,20 @@
 
 #define PUSH_DWORDS 2
 #define BO_LEN      4096
+
+/* NVIF subchannel allocation (Mesa nouveau_ws_subchan_alloc): CHANNEL_ALLOC
+ * alone creates no subchannels on Pascal (nr_subchan=0); FECS faults at 0x0
+ * (PDE) when the pushbuffer header references subch 1 with no class. The
+ * NVIF ioctl (DRM_NOUVEAU_NVIF) creates the subchannel object. */
+struct nvif_ioctl_v0_hdr { uint8_t version; uint8_t type; uint8_t pad02[4];
+                           uint8_t owner; uint8_t route;
+                           uint64_t token; uint64_t object; };
+struct nvif_new_v0 { uint8_t version; uint8_t pad01[6]; uint8_t route;
+                     uint64_t token; uint64_t object;
+                     uint32_t handle; int32_t oclass; uint8_t data[16]; };
+struct nvif_args { struct nvif_ioctl_v0_hdr ioctl; struct nvif_new_v0 new; };
+#define DRM_IOCTL_NOUVEAU_NVIF_TEST \
+    DRM_IOWR(DRM_COMMAND_BASE + DRM_NOUVEAU_NVIF, struct nvif_args)
 /* VAs overridable via env M1_PUSHVA/M1_OUTVA (hex) to test the low-32-bit
  * GPFIFO-entry hypothesis: 0x100000000 has lower_32=0 -> if method fetch uses
  * only low 32 bits, FECS reads 0x0. A VA < 2^32 (e.g. 0x100000) isolates it. */
@@ -178,6 +192,25 @@ int main(int argc, char **argv)
            r, e, r < 0 ? strerror(e) : "ok", ca.channel,
            ca.pushbuf_domains, ca.nr_subchan, ca.notifier_handle);
     if (r < 0) { close(fd); return 3; }
+
+    /* 2b. NVIF subchannel alloc (required before EXEC on Pascal). */
+    {
+        struct nvif_args a;
+        memset(&a, 0, sizeof(a));
+        a.ioctl.version = 0;
+        a.ioctl.type = 0x02; /* NVIF_IOCTL_V0_NEW */
+        a.ioctl.route = 0xff; /* NVIF_IOCTL_V0_ROUTE_HIDDEN */
+        a.ioctl.token = (uint64_t)ca.channel;
+        a.new.version = 0;
+        a.new.route = 0x00; /* NVIF_IOCTL_V0_ROUTE_NVIF */
+        a.new.handle = ((uint32_t)(0xbeef + ca.channel) << 16) | 0x00c0;
+        a.new.oclass = 0xc1c0; /* PASCAL_COMPUTE_B */
+        r = ioctl(fd, DRM_IOCTL_NOUVEAU_NVIF_TEST, &a);
+        e = errno;
+        printf("[m1] NVIF subchan alloc handle=0x%x oclass=0xc1c0: ret=%d "
+               "errno=%d (%s)\n", a.new.handle, r, e, r < 0 ? strerror(e) : "ok");
+        if (r < 0) { close(fd); return 3; }
+    }
 
     /* 3. GEM_NEW pushbuf BO + output BO. */
     uint32_t push_handle, out_handle;
