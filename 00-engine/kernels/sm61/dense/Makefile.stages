@@ -29,7 +29,7 @@ stages: $(STAGES:%=$(BUILD)/%)
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm_theirs.asm $(CONSTS) $(SM70)/nvrm_rm.inc $(SM70)/nvrm_card.inc $(SM70)/nvrm_dma.inc $(BASE)/nvrm_print.inc | $(BUILD)
+$(BUILD)/nvrm.o: nvrm.asm $(CONSTS) $(SM70)/nvrm_rm.inc $(SM70)/nvrm_card.inc $(SM70)/nvrm_dma.inc $(BASE)/nvrm_print.inc | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
 
 $(BUILD)/%.o: tests/%.asm tests/stage.inc const_kernel.inc ../sass_sm61_ops.inc $(CONSTS) | $(BUILD)

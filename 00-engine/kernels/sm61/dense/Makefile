@@ -33,8 +33,8 @@ all: $(BUILD)/asm-llm-gpu
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/nvrm.o: nvrm_theirs.asm nvrm_consts_sm61.inc $(SM70)/nvrm_consts_theirs.inc $(SM70)/nvrm_defs.inc $(SM70)/nvrm_rm.inc $(SM70)/nvrm_card.inc $(SM70)/nvrm_dma.inc $(BASE)/nvrm_print.inc | $(BUILD)
-	$(NASM) $(NASMFLAGS) -I$(SM70) -o $@ nvrm_theirs.asm
+$(BUILD)/nvrm.o: nvrm.asm nvrm_consts_sm61.inc $(SM70)/nvrm_consts_theirs.inc $(SM70)/nvrm_defs.inc $(SM70)/nvrm_rm.inc $(SM70)/nvrm_card.inc $(SM70)/nvrm_dma.inc $(BASE)/nvrm_print.inc | $(BUILD)
+	$(NASM) $(NASMFLAGS) -I$(SM70) -o $@ nvrm.asm
 
 $(BUILD)/sampling.o: $(BASE)/sampling.asm | $(BUILD)
 	$(NASM) $(NASMFLAGS) -o $@ $<
