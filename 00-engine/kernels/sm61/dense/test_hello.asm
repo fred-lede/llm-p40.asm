@@ -3,7 +3,7 @@
 ; Mirrors 00-engine/kernels/sm70/dense/test_hello.asm, smoke-sized:
 ; ONE kernel (k_smoke: out[tid] = tid*3 + base), grid 1x1x1, block 128.
 ; Launch path per RESEARCH §1: Pascal classes (NVC0C0 compute, NVC0B5 DMA),
-; QMD V01_07 (256 B), SET_QMD_VERSION issued once at gpu_init.
+; QMD v02_01 (256 B), SET_QMD_VERSION issued once at gpu_init.
 ; Open §2 items exercised here: PROGRAM dispatch via CIRCULAR_QUEUE_ADDR/
 ; PROGRAM_OFFSET (dw8/9/10), CB0 param window, RELEASE0 semaphore.
 ; ============================================================================
@@ -109,7 +109,7 @@ _start:
     call    gpu_alloc
     mov     r14, rax
 
-    ; 5. Build QMD (Pascal NVC0C0 V01_07) at r13+0x000, cbuf at r13+0x100
+    ; 5. Build QMD (Pascal NVC0C0 v02_01) at r13+0x000, cbuf at r13+0x100
     mov     rdi, r13
     mov     rsi, r12                    ; prog_va = k_smoke SASS buffer
     mov     rdx, 0x10000
@@ -123,7 +123,7 @@ _start:
     mov     [r13 + 0x100 + 0x140], r14
     mov     dword [r13 + 0x100 + 0x148], 0x1000
 
-    ; 6. RELEASE0 -> semaphore at r13+0x2000 (V01_07: enable bit lives in dw6,
+    ; 6. RELEASE0 -> semaphore at r13+0x2000 (v02_01: enable bit lives in dw4,
     ;    set by the fill; addr/payload dwords same as Volta: dw23/24/25)
     lea     rax, [r13 + 0x2000]
     mov     qword [rax], 0

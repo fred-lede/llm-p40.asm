@@ -529,7 +529,7 @@ bake_selection_tail:
 ; Internal helper: bake_packed_chain(rdi = dst_chain_va, rsi = src_qmds_va,
 ;                                    edx = num_qmds, r8 = tail_flag_va)
 ; Packs 256B QMDs contiguously and links each parent -> child via Pascal
-; hardware DEPENDENT_QMD0 (dw5 = child_va >> 8, dw6[14:13] = 0x13).
+; hardware DEPENDENT_QMD0 (dw15 = child_va >> 8, dw4 = QMD_DW4_DEP_LINK (bits 13|14 = 0x6000)).
 ; Tail QMD enables RELEASE0 writing u64(1) to tail_flag_va with FE_SYSMEMBAR.
 ; ----------------------------------------------------------------------------
 bake_packed_chain:
@@ -958,6 +958,8 @@ bake_decode_matvec:
     je      .stub_hit
 %endmacro
 
+msg_code_va_overflow:
+    db "[ERR] SM61: code VA exceeds PROGRAM_REGION + 4 GiB (QMD dw8 overflow)", 10, 0
 msg_stub_launch:
     db "[ERR] SM61: refusing to launch EXIT-only stub kernel on a live host path", 10
     db "      (hardware gate deferred - GR ctxgen blocker, see task-2-report.md)", 10, 0
@@ -1377,6 +1379,72 @@ gpu_model_init:
     jz      .err_alloc
     mov     [rbp + GMOD_STAGE_VA], rax
 
+    ; A QMD prefetch starts at the selected kernel, even near the end of
+    ; the image. Cover the entire window across the following VRAM gap.
+    lea     rdi,[rel sass_kernels_end]
+    lea     rax,[rel sass_kernels_start]
+    sub     rdi,rax
+    add     rdi,BATCH_PREFETCH_BYTES
+    mov     esi, (GPU_ALLOC_CPU | GPU_ALLOC_WC)   ; ReBAR fast path: CPU WC map of VRAM
+    call    gpu_alloc
+    test    rax, rax
+    jnz     .code_direct                          ; CPU-mapped -> direct memcpy
+    ; Fallback (non-ReBAR, 256MB BAR1): pure VRAM + DMA Copy Engine streaming
+    xor     esi, esi
+    call    gpu_alloc
+    test    rax, rax
+    jz      .err_alloc
+    mov     [rbp + GMOD_VRAM_CODE], rax
+    mov     rdi, rax
+    lea     rsi, [rel sass_kernels_start]
+    lea     rdx, [rel sass_kernels_end]
+    sub     rdx, rsi
+    call    dma_upload_cpu_to_vram
+    test    rax, rax
+    js      .err_wait
+    jmp     .code_done
+.code_direct:
+    mov     [rbp + GMOD_VRAM_CODE], rax
+    ; Direct Write-Combining copy CPU -> GDDR6X over PCIe Gen4 ReBAR!
+    mov     rdi, rax
+    lea     rsi, [rel sass_kernels_start]
+    lea     rdx, [rel sass_kernels_end]
+    sub     rdx, rsi
+    mov     rcx, rdx
+    shr     rcx, 3
+    rep     movsq
+    mov     rcx, rdx
+    and     rcx, 7
+    rep     movsb
+    sfence
+.code_done:
+    ; 4b. Guard: code VA must stay within the first 4 GiB of PROGRAM_REGION
+    ; (QMD dw8 = prog_va - PROGRAM_REGION is 32 bits; gpu_fill_qmd_base
+    ; poisons the GPU otherwise). Fail loudly before any weights upload
+    ; or QMD bake if the bump allocator has run past it.
+    push    rcx
+    push    rdx
+    mov     rax, [rbp + GMOD_VRAM_CODE]
+    lea     rcx, [rel sass_kernels_end]
+    lea     rdx, [rel sass_kernels_start]
+    sub     rcx, rdx
+    add     rcx, BATCH_PREFETCH_BYTES
+    add     rax, rcx                    ; code_va_end
+    mov     rcx, PROGRAM_REGION
+    sub     rax, rcx
+    shr     rax, 32
+    jz      .code_va_ok
+    pop     rdx
+    pop     rcx
+    lea     rdi, [rel msg_code_va_overflow]
+    call    sys_write_str
+    mov     edi, 1
+    call    sys_exit_group
+.code_va_ok:
+    pop     rdx
+    pop     rcx
+    jmp     .weights
+.weights:
     ; 5. Allocate VRAM for weights (off_embed .. file_size)
     ;    Fast path: try CPU WC mapping (ReBAR 32GB BAR1 -> ~80 ms direct memcpy!)
     ;    Fallback (256MB BAR1): pure VRAM + 16 MiB DMA Copy Engine streaming
@@ -1411,7 +1479,7 @@ gpu_model_init:
     call    gg_upload
     test    rax, rax
     js      .err_wait
-    jmp     .code
+    jmp     .weights_done
 .asmbin_weights:
     mov     r12, [r15 + HDR_OFF_EMBED]
     mov     r13, r14
@@ -1464,48 +1532,9 @@ gpu_model_init:
     sub     rcx, r12
     add     rcx, rax
     mov     [rbp + GMOD_VRAM_FNORM], rcx
+    jmp     .weights_done
 
-.code:
-    ; A QMD prefetch starts at the selected kernel, even near the end of
-    ; the image. Cover the entire window across the following VRAM gap.
-    lea     rdi,[rel sass_kernels_end]
-    lea     rax,[rel sass_kernels_start]
-    sub     rdi,rax
-    add     rdi,BATCH_PREFETCH_BYTES
-    mov     esi, (GPU_ALLOC_CPU | GPU_ALLOC_WC)   ; ReBAR fast path: CPU WC map of VRAM
-    call    gpu_alloc
-    test    rax, rax
-    jnz     .code_direct                          ; CPU-mapped -> direct memcpy
-    ; Fallback (non-ReBAR, 256MB BAR1): pure VRAM + DMA Copy Engine streaming
-    xor     esi, esi
-    call    gpu_alloc
-    test    rax, rax
-    jz      .err_alloc
-    mov     [rbp + GMOD_VRAM_CODE], rax
-    mov     rdi, rax
-    lea     rsi, [rel sass_kernels_start]
-    lea     rdx, [rel sass_kernels_end]
-    sub     rdx, rsi
-    call    dma_upload_cpu_to_vram
-    test    rax, rax
-    js      .err_wait
-    jmp     .code_done
-.code_direct:
-    mov     [rbp + GMOD_VRAM_CODE], rax
-    ; Direct Write-Combining copy CPU -> GDDR6X over PCIe Gen4 ReBAR!
-    mov     rdi, rax
-    lea     rsi, [rel sass_kernels_start]
-    lea     rdx, [rel sass_kernels_end]
-    sub     rdx, rsi
-    mov     rcx, rdx
-    shr     rcx, 3
-    rep     movsq
-    mov     rcx, rdx
-    and     rcx, 7
-    rep     movsb
-    sfence
-.code_done:
-
+.weights_done:
     ; 7. Precompute exact FP64->FP32 RoPE cos/sin tables [max_seq, head_dim/2] & upload to VRAM!
     mov     rdi, [rbx + CTX_BUF_INV_FREQ]
     mov     rsi, [rbx + CTX_HEAD_DIM]

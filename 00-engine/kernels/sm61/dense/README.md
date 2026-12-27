@@ -16,7 +16,7 @@ Stage programs (driver-only, no inference engine): `make -f Makefile.stages stag
 
 - **Pascal `GP102` (`SM61`) Direct NVRM/UVM Driver (`nvrm.asm`, `nvrm_consts_theirs.inc`):**
   - Talks directly to `/dev/nvidiactl`, `/dev/nvidia<N>`, and `/dev/nvidia-uvm` on proprietary NVIDIA `580.x` drivers (cross-checked against `580.196.07` DKMS headers).
-  - Uses Pascal hardware classes: `PASCAL_CHANNEL_GPFIFO_A (0xC06F)`, `PASCAL_COMPUTE_A (0xC0C0)`, `PASCAL_DMA_COPY_A (0xC0B5)`, with `QMDv01_07` launches and the `c[0x0][0x140+]` param-block ABI.
+  - Uses Pascal hardware classes: `PASCAL_CHANNEL_GPFIFO_A (0xC06F)`, `PASCAL_COMPUTE_A (0xC0C0)`, `PASCAL_DMA_COPY_A (0xC0B5)`, with `QMD v02_01` launches and the `c[0x0][0x140+]` param-block ABI.
   - Single-GPU device selection (`--gpu N`, validated `0..63`) and sticky timeout/poisoning propagation (`GPU_ERR_TIMEOUT = -110`, `g_gpu_poisoned`).
 - **Kernel inventory (`make -C kernels/sm61/dense audit`): 52 real + 13 `EXIT`-only stubs + 2 symbol aliases = 67 exported `k_*` symbols / 45152 SM61 slots / 361216 B `.rodata`; 0 illegal opcodes.** Hard gates: `sass.py verify --arch SM61` (65 entries / 45152 instructions / 0 errors / 0 warnings) and byte-exact ptxas provenance for **51/51** PTX-derived streams (`provenance_sm61.py`, wired into `make audit`).
 - **Decode:** `Q8_0`/`Q4_K`/`Q6_K` `IDP.4A` (`dp4a`) matvecs with split-K `4w` dispatch, compacted SwiGLU, `Q8_1` quantized-decode family, and fused `k_fused_qk_rope_gqa` (RMSNorm + RoPE + causal GQA + KV write) with a fused 8-lane sub-warp `Q8_1` output epilogue (`p_px_q8`/`p_px_sc` at `0x1d0`/`0x1d8`).
