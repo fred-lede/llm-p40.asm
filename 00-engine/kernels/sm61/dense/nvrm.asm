@@ -284,12 +284,27 @@ open_channel:
     mov     rbx, [rel g_active_gpu]
     mov     [r12 + CH_ENGINE], esi
 
-    mov     edi, GPFIFO_NUM_ENTRIES * 8
+    ; Ring allocation: 3 MiB, not just the 0x80000 bytes of entries.
+    ; gpu_model.asm derives ring-internal slots from g_gpu+GPU_GPFIFO_VA
+    ; (GPFIFO_TAIL_SLOT 0x230000, GPFIFO_STATE_SLOT 0x240000,
+    ; GPFIFO_SEM_SLOT 0x270000). Entries occupy only the first 0x80000
+    ; bytes (GPFIFO_NUM_ENTRIES * 8, masked by GPFIFO_MASK), so the
+    ; extra bytes are free scratch: gpu_alloc maps the whole block
+    ; CPU-side (GPU_ALLOC_CPU) and into the card's address space, so
+    ; both the CPU zeroing loop and GPU writes land on resident VAs.
+    mov     edi, 0x300000
     mov     esi, GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA | GPU_ALLOC_CACHED
     call    gpu_alloc
     test    rax, rax
     jz      .fail
     mov     [r12 + CH_RING], rax
+    ; Publish the ring base for the engine's ring-internal slots.
+    ; gpu_open() zeroed g_gpu, so this is the first write; keep the
+    ; first channel's base (the compute channel, opened first).
+    cmp     qword [rbx + GPU_GPFIFO_VA], 0
+    jne     .ring_published
+    mov     [rbx + GPU_GPFIFO_VA], rax
+.ring_published:
 
     mov     edi, 0x1000
     mov     esi, GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_CACHED

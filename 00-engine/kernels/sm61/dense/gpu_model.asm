@@ -370,6 +370,7 @@ get_kernel_va:
 ; all regs except rax!
 ; ----------------------------------------------------------------------------
 patch_qmd_kernel:
+    push    r11                           ; preserve caller's patch-table cursor
     mov     rax, rsi
     mov     r11, PROGRAM_REGION
     sub     rax, r11                      ; dw8 = PROGRAM_OFFSET (prog_va - GPU_LOW_VA_BASE)
@@ -392,6 +393,7 @@ patch_qmd_kernel:
     or      eax, QMD_VERSION_V02_01
     mov     [rdi + 18*4], eax
     mov     dword [rdi + 20*4], 1         ; CONSTANT_BUFFER_VALID(0)
+    pop     r11
     ret
 
 ; ----------------------------------------------------------------------------
@@ -544,7 +546,7 @@ bake_packed_chain:
     mov     [rdi - QMD_SIZE + QMD_DEP0_PTR_OFF], eax
     and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW4_DEP_LINK
     and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW4_REL0_EN
-    or      dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], QMD_DW4_DEP_LINK
+    ; DEP_LINK cleared: dispatch is per-kernel PCAS, not hardware chaining.
     jmp     .lp
 .tail:
     and     dword [rdi - QMD_SIZE + QMD_DEP0_CTRL_OFF], ~QMD_DW4_DEP_LINK
@@ -599,28 +601,43 @@ relocate_chain_to_vram:
     ret
 
 build_pushbuf:
+    ; rdi = pb_ptr, rsi = chain_root_va, rdx = num_qmds
+    ; Per-kernel PCAS (proven sm61/qwen35/graph.asm model): one
+    ; WAIT_FOR_IDLE + SEND_PCAS_A + SEND_SIGNALING_PCAS_B per QMD, so
+    ; dependent kernels serialize in hardware instead of relying on the
+    ; unproven DEP_LINK chain. 6 dwords per QMD + 2 header dwords.
     mov     r8, rdi                     ; pb_ptr
-    mov     rax, rsi                    ; chain_root_va
-    shr     rax, 8                      ; root_va >> 8
-
+    mov     r10, rsi                    ; chain_root_va
+    mov     r11, rdx                    ; num_qmds
+    shl     r11, 8                      ; byte span: num_qmds * 256
     xor     ecx, ecx
-    ; 1. Invalidate L1 global data cache once so kernels see fresh CPU-written state.{tok,pos}
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], NVC3C0_INV_GLOBAL_DATA_VAL
     inc     ecx
-
-    ; 2. ONE root PCAS launch -> DEP_LINK chains all decode QMDs autonomously!
+    xor     r9d, r9d                    ; byte offset of QMD i (i*256)
+.bp_lp:
+    cmp     r9, r11
+    jae     .bp_done
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_WAIT_FOR_IDLE, 1)
+    inc     ecx
+    mov     dword [r8 + rcx*4], 0
+    inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
     inc     ecx
+    mov     rax, r10
+    add     rax, r9
+    shr     rax, 8
     mov     [r8 + rcx*4], eax
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
     inc     ecx
-
-    mov     eax, ecx                    ; 6 dwords (24 bytes!)
+    add     r9, 256
+    jmp     .bp_lp
+.bp_done:
+    mov     eax, ecx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -629,10 +646,12 @@ build_pushbuf:
 ; invalidates L1 global data + SKED QMD cache (0x0298) before kicking root QMD 0!
 ; ----------------------------------------------------------------------------
 build_pushbuf_sked:
+    ; rdi = pb_ptr, rsi = chain_root_va, rdx = num_qmds
+    ; Same per-kernel PCAS loop as build_pushbuf, plus SKED cache invalidate.
     mov     r8, rdi
-    mov     rax, rsi
-    shr     rax, 8
-
+    mov     r10, rsi
+    mov     r11, rdx
+    shl     r11, 8
     xor     ecx, ecx
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
@@ -642,15 +661,29 @@ build_pushbuf_sked:
     inc     ecx
     mov     dword [r8 + rcx*4], 0
     inc     ecx
+    xor     r9d, r9d
+.bps_lp:
+    cmp     r9, r11
+    jae     .bps_done
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_WAIT_FOR_IDLE, 1)
+    inc     ecx
+    mov     dword [r8 + rcx*4], 0
+    inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
     inc     ecx
+    mov     rax, r10
+    add     rax, r9
+    shr     rax, 8
     mov     [r8 + rcx*4], eax
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_SIGNALING_PCAS_B, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], NVC3C0_PCAS_INVALIDATE_SCHEDULE
     inc     ecx
-    mov     eax, ecx                    ; 8 dwords (32 bytes!)
+    add     r9, 256
+    jmp     .bps_lp
+.bps_done:
+    mov     eax, ecx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1835,16 +1868,18 @@ gpu_model_init:
     jz      .err_alloc
     mov     [rel packed_f16_va], rax
 .packed_scratch_ready:
-    ; Slot budgets handle up to 13 decode QMDs/layer (split Q/K/V + Q8_1 quant + mixed Gate/Up)
+    ; Slot budgets handle up to 19 decode QMDs/layer (split Q/K/V + Q8_1 quant + mixed Gate/Up)
     ; Reserve batched slots for mixed input and output quantizers.
-    imul    r12, [rbx + CTX_N_LAYERS], 14
+    ; bp_slot_base must exceed the decode slot count (19/layer + embed/final
+    ; tail), otherwise the BP loop rewinds into decode slots and overwrites them.
+    imul    r12, [rbx + CTX_N_LAYERS], 20
     add     r12, 8
     mov     [bp_slot_base], r12
     imul    r13, [rbx + CTX_N_LAYERS], 18
     add     r13, 8
     lea     rdi,[r12+r13]
     imul    rdi,1536                    ; slot plus two packed chain copies
-    add     rdi,8192
+    add     rdi,0x10000                 ; PB arena (4 x 0x2000) + prompt_ids + QMD slots
     mov     rsi, (GPU_ALLOC_SYSMEM | GPU_ALLOC_CPU | GPU_ALLOC_LOW_VA)
     call    gpu_alloc
     test    rax, rax
@@ -1869,17 +1904,21 @@ gpu_model_init:
     mov     [rbp + GMOD_TAIL_FLAG_VA], rcx
     mov     qword [rcx], 0
     mov     qword [rbp + GMOD_SEQ_COUNTER], 0
-    lea     rcx, [rax + 0x00200]
+    ; Pushbuffers get 0x2000 bytes each (6 dwords per QMD: WAIT_FOR_IDLE +
+    ; SEND_PCAS_A + SEND_SIGNALING_PCAS_B, plus header). Graph = 311 QMDs
+    ; -> 1868 dwords = 7472 bytes < 0x2000 (fits to 341). prompt_ids (2 KiB) sits at
+    ; 0x1000, below the first pushbuffer; QMD slots start at 0x10000.
+    lea     rcx, [rax + 0x02000]
     mov     [rbp + GMOD_PB_PREFILL_VA], rcx
-    lea     rcx, [rax + 0x00300]
+    lea     rcx, [rax + 0x04000]
     mov     [rbp + GMOD_PB_DECODE_VA], rcx
-    lea     rcx, [rax + 0x00400]
+    lea     rcx, [rax + 0x06000]
     mov     [rbp + GMOD_PB_BP_VA], rcx
-    lea     rcx, [rax + 0x00500]
+    lea     rcx, [rax + 0x08000]
     mov     [rbp + GMOD_PB_BPL_VA], rcx
     lea     rcx, [rax + 0x01000]
     mov     [rbp + GMOD_PROMPT_IDS_VA], rcx
-    lea     rcx,[rax+8192]
+    lea     rcx,[rax+0x10000]
     mov     [rbp+GMOD_QMDS_VA],rcx
     lea     rax,[r12+r13]
     shl     rax,10
@@ -3156,33 +3195,39 @@ gpu_model_init:
     mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
     add     rsi, r15
+    mov     edx, [rbp + GMOD_NUM_QMDS_PREF]
     call    build_pushbuf
     mov     [rbp + GMOD_PB_PREF_DW], eax
     mov     rdi, [rbp + GMOD_PB_DECODE_VA]
     mov     rsi, [rbp + GMOD_CHAIN_DEC_VA]
     add     rsi, r15
+    mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
     call    build_pushbuf
     mov     [rbp + GMOD_PB_DEC_DW], eax
     jmp     .e4c_pb_done
 .e4c_sysmem_fallback:
     mov     rdi, [rbp + GMOD_PB_PREFILL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_PREF_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_PREF]
     call    build_pushbuf
     mov     [rbp + GMOD_PB_PREF_DW], eax
 
     mov     rdi, [rbp + GMOD_PB_DECODE_VA]
     mov     rsi, [rbp + GMOD_CHAIN_DEC_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_DEC]
     call    build_pushbuf
     mov     [rbp + GMOD_PB_DEC_DW], eax
 .e4c_pb_done:
 
     mov     rdi, [rbp + GMOD_PB_BP_VA]
     mov     rsi, [rbp + GMOD_CHAIN_BP_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_BP]
     call    build_pushbuf_sked
     mov     [rbp + GMOD_PB_BP_DW], eax
 
     mov     rdi, [rbp + GMOD_PB_BPL_VA]
     mov     rsi, [rbp + GMOD_CHAIN_BPL_VA]
+    mov     edx, [rbp + GMOD_NUM_QMDS_BPL]
     call    build_pushbuf_sked
     mov     [rbp + GMOD_PB_BPL_DW], eax
 

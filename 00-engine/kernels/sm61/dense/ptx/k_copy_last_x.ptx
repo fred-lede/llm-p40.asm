@@ -38,7 +38,7 @@
     sub.u32  %r6, %r5, 1;                // last_b
     mul.lo.u32 %r7, %r6, %r0;            // last_b * dim
     add.u32  %r7, %r7, %r4;              // src idx
-    cvt.u64.u32 %rd3, %r7;
+    mul.wide.u32 %rd3, %r7, 4;           // src BYTE offset = elem idx * 4 (f32)
     mul.wide.u32 %rd4, %r4, 4;
     add.s64  %rd5, %rd1, %rd3;
     ld.global.f32 %f0, [%rd5];

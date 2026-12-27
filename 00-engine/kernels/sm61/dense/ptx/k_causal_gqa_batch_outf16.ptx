@@ -142,6 +142,7 @@ L_st_t0:
     @%p3 st.shared.v4.f32 [%r22 + 12288], {%f23,%f24,%f25,%f26};
 L_skip_ld:
     bar.sync 0;
+    mov.u32  %r29, %r21;                   // reset read offset per KV tile (r29 accumulates across outer iters)
 
     // ---- inner causal loop (warp-uniform skips) ----
     @!%p0 bra L_after_inner;
@@ -384,6 +385,7 @@ L_after_inner:
     shl.b64  %rd10, %rd10, 2;                // lane*4
     add.s64  %rd9, %rd9, %rd10;
     shl.b64  %rd9, %rd9, 1;                  // *2 bytes (f16)
+    add.s64  %rd9, %rd9, %rd0;               // + px_q8 base
     st.global.v2.b32 [%rd9], {%rb2, %rb4};
     exit;
 }
