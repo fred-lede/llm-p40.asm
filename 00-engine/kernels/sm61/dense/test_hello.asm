@@ -134,6 +134,7 @@ _start:
     or      eax, QMD_REL0_STRUCT_1W
     mov     [r13 + QMD_REL0_ADDR_HI_OFF], eax
     mov     dword [r13 + QMD_REL0_PAYLOAD_OFF], 0x12345678
+    or      dword [r13 + 4*4], QMD_DW4_REL0_EN
 
     ; 7. Compute pushbuffer at r13+0x1000 (Pascal NVC0C0 methods, §1)
     lea     r8, [r13 + 0x1000]
@@ -141,6 +142,10 @@ _start:
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INV_SHADER_CACHES_NO_WFI, 1)
     inc     ecx
     mov     dword [r8 + rcx*4], NVC3C0_INV_ALL_CACHES_VAL
+    inc     ecx
+    mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_INVALIDATE_SKED_CACHES, 1)
+    inc     ecx
+    mov     dword [r8 + rcx*4], 0
     inc     ecx
     mov     dword [r8 + rcx*4], NVM_HDR(1, NVC3C0_SEND_PCAS_A, 1)
     inc     ecx
