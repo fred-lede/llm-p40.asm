@@ -89,8 +89,19 @@ to select 2, 4, 8 or 16 slots. The engine must support `--slot-http`
 and the selected `--slots N`. Omit `--q4-slots` for the original two-slot
 engine. The server then omits `--slots` from the child command.
 
-The server admits complete requests in FIFO order. Cancellations take
-priority. From idle, the server can fill all N slots immediately. When
+By default the server admits complete requests in FIFO order. Set
+`--q4-max-overtakes N` (1 to 47) to prefer the smallest requested
+`max_tokens` (default 64) among queued jobs. Equal limits stay in FIFO
+order. Each time a younger request dispatches, every older waiter it
+passed uses one of its N overtakes. Once a waiter reaches N, no later
+ticket can pass it. This bounds bypasses, not elapsed time. The limit
+estimates decode work only. Prompt cost and early EOS can change actual
+runtime. The server parses a scratch copy at enqueue to read the limit.
+Validation still runs at dispatch, and a rejected dispatch counts.
+`q4_overtakes_total` counts the individual tickets passed. Timeouts
+still follow arrival order. Cancellations take priority.
+
+From idle, the server can fill all slots immediately. When
 a STEP retires a request, the remaining jobs get four more STEPs before
 the next admission if at least two jobs are still live. Other completions
 during those four STEPs do not extend the wait. A refill admits up to
@@ -101,9 +112,9 @@ live job, the server can always fill the second slot without this delay.
 This spreads new prompt work across rounds. It can increase queue time,
 especially with a slow worker. Queued requests remain subject to
 `--queue-timeout-ms` even when a slot is free. The server still sends
-at most N BEGIN commands between STEPs while jobs are live, including
+at most N BEGIN commands between STEPs while jobs can advance, including
 rejected prompts. A completed response owns its slot until the last write
-drains or the client disconnects. Each admitted request reserves up to
+drains or the client disconnects. Each buffered request reserves up to
 `max_tokens * 7 * 4096 + 8192` bytes of virtual memory for raw and
 JSON-escaped output (about 56 MiB at 2048 tokens). A failed reservation
 returns HTTP 503 before the request reaches the engine.
@@ -130,12 +141,42 @@ curl http://127.0.0.1:8080/v1/completions -H 'Content-Type: application/json' \
 
 The prompt is one nonempty user turn without NUL bytes. The engine applies
 its no-thinking template. Generation is greedy, with `max_tokens` 1–2048
-(default 64), optional `temperature: 0` and optional `stream: false`.
-Chat, streaming, stop strings, other fields, duplicate keys and requests
-exceeding the engine context return HTTP 400. A mismatched model returns
-404. A TCP reset cancels active work after the current command drains.
+(default 64) and optional `temperature: 0`. Omit `stream` or set it to
+`false` for one JSON response. Chat, unsupported fields, duplicate keys
+and requests exceeding the engine context return HTTP 400. A mismatched
+model returns 404. A TCP reset cancels active work after the current command drains.
 A write-half close still permits delivery. Wait for `q4_ready 1` in
 `/metrics` before benchmarking.
+
+For incremental text, add `"stream":true` to the completion request
+and use `curl -N`. After the engine accepts the prompt, each STEP can
+produce a `text/event-stream` event. A finish event reports `length` or
+`stop`. Set `"stream_options":{"include_usage":true}` for a usage event
+before `data: [DONE]`. Only streaming requests accept these options
+and `stop` (one string or an array of one to four strings, each 1 to
+256 UTF-8 bytes). The server holds incomplete UTF-8 and possible stop
+prefixes across pieces. A match omits the stop and cancels a live slot.
+Usage counts generated pieces, including those that completed the stop.
+
+Each stream reserves 4,354 raw bytes and 128 KiB of socket output.
+By default, the server uses STEP for compatibility with older engines.
+If the next worst-case event no longer fits, the server closes the
+connection without a terminator and cancels any remaining work.
+
+Add `--q4-flow-control` to **q4-server** with an engine that supports
+[per-slot grants](../../kernels/sm86/qwen35-moe/README.md#backpressure-on-individual-slots).
+There is no protocol negotiation. The server parks a stream on the first
+partial or blocked write. It keeps the slot and its KV state, and grants
+another round only after the pending bytes drain. This bounds pending
+output to one round per stream. The `q4_parked_mask` metric shows the
+slots withheld at the last scheduling decision.
+
+Only runnable slots count toward refill pacing. If all live slots are
+parked, the server can still admit work in free slots. Otherwise it waits
+in epoll for socket progress, new requests or a timeout. A reset or more
+than 60 seconds without write progress closes the stalled stream and
+cancels live work. Other slots cannot extend that deadline. Treat a
+missing `[DONE]` as an incomplete response in either mode.
 
 Run the smoke client **instead of** starting the server manually:
 
@@ -144,6 +185,21 @@ python3 "$H/q4_smoke.py" --server "$H/build/q4-server" --engine "$K/build/qwen35
   --model "$MODEL" --ple-gguf "$PLE" --gpu "$GPU"
 make -C "$H" test-q4  # test peer, no GPU or model
 ```
+
+For a closed-loop benchmark, append `--goodput-ms 2000 --clients 16
+--requests 128 --slots 4` to the smoke command. The engine must support
+the selected slot count. Each client sends another counting prompt after its
+previous response, capped at 32 output tokens per request. The run starts
+after engine readiness, without a warmup. The benchmark uses buffered
+responses, so the deadline covers the whole HTTP exchange.
+
+`goodput_rps` counts successful responses within the deadline per wall second.
+The denominator includes late and failed attempts. `p95_e2e_ms` uses successful
+responses, including late ones. `failed` includes HTTP errors, invalid responses
+and transport failures; `unavailable` counts the HTTP 503 subset. No successful
+responses gives a null percentile and a nonzero exit. Omit `--goodput-ms` to
+run the original smoke checks.
+
 
 The client launches and stops the server, checks an invalid request,
 sends concurrent 16- and 24-token requests, resets a live request and
@@ -156,7 +212,11 @@ kernel execution. Non-streaming responses have no client-visible TTFT.
 
 `make test-q4` exercises all four widths with a CPU peer. It fills the
 slots, resets queued and active clients, checks FIFO refill under repeated
-context errors and verifies each response. To run the same checks against
+context errors and verifies each response. The Linux loopback test fills
+two TCP send queues, checks the grants seen by the peer, resets one
+reader and verifies reuse. It drains the other stream and checks every
+piece, usage and `[DONE]`. It also checks default overflow cancellation.
+To run the same checks against
 the companion engine's NASM scheduler, build its multi-slot CPU fixture
 with `make -C "$K" test-slots` and run
 `python3 -B "$H/test_q4.py" "$H/build/q4-server" "$K/build/slot-fixture"`.
@@ -169,7 +229,12 @@ to keep the slot count and protocol in sync.
 Slot HTTP uses little-endian (operation, slot, byte count) u32 triples.
 BEGIN (1) adds a u32 generation limit followed by the counted prompt.
 STEP (2) advances all live slots; CANCEL (3) releases one. Both have
-zero byte count. Replies reuse the 16-byte header from engine ABI v1:
+zero byte count. With `--q4-flow-control`, the server replaces each STEP
+with the triple `(5, 0, 4)` followed by a little-endian u32 readiness mask.
+Only set bits can advance or retire in that round. A parked slot stays
+in the ACK live mask. The server sends no STEP for an empty grant.
+
+Replies reuse the 16-byte header from engine ABI v1:
 TOKEN has the slot index as ID and one decoded piece as payload.
 An ACK at startup and after each command carries the live bitmask as ID.
 Only BEGIN ACK has a payload: u32 prompt tokens, zero for context overflow.

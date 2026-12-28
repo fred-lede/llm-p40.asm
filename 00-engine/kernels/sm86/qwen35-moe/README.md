@@ -32,6 +32,23 @@ against a stock build at the same chunk size. Grouping can reduce time to
 first token when rows share experts.
 Run `make test-iq4-walk` to check the grouping and outputs on CPU.
 
+With `-DQ4_MOE_WALK -DQ4_MOE_X4`, extra blocks in the grouping launch
+transpose each 4×32 tile of FP32 inputs into 32 four-value vectors.
+Gate and Up reuse those vectors for every route. This trades an extra
+read and write per input for fewer load instructions in the walk.
+The assembler rejects X4 without the walk. To compare with the
+walk above, keep the prompt and chunk size fixed (for example,
+`--prefill-chunk 12 --no-mtp`) and measure time to the first token.
+The single-token decode path is unchanged.
+
+```sh
+make BUILD=build/x4 SASS_DEFINES="-DQ4_MOE_WALK -DQ4_MOE_X4" all
+make test-iq4-x4
+```
+
+The CPU test checks the transpose, route order and FP32 results
+against the scalar path.
+
 Gated DeltaNet prefill keeps eight state columns per warp in registers. Convolution and recurrent state remain FP32. Full attention stores FP16 K and V by default. The 256-channel FP16 attention kernel evaluates complete aligned 16-query tiles with causal HMMA and online softmax. The vector path handles offsets and tails outside that geometry. Both apply the model's partial RoPE and sigmoid gate. For a single query at position 1,024 or later, eight CTAs split the FP16 cache across 32 warps per head, then merge their online softmax results.
 
 Decode reuses a persistent on-device graph with a single submission per token. Compatible Q8 projections, routed Q4_K Gate and Up, and the Q6_K output head consume per-block Q8 activations with signed DP4A. The router preserves lower expert IDs on ties.
@@ -366,13 +383,54 @@ chunk, mapping up to eight increments per plane at once. Decode still
 grows the cache on demand. Only a backing allocation rejected before mapping
 is retried in 1 MiB pieces. The last mapping is rounded to 4 KiB. Chat /stats includes
 the mapped KV bytes. Mappings are retained across /clear; no eviction or
-cross-request sharing. Only active when MTP is **off**. With MTP the engine
-allocates the full cache at startup. Demand backing can instead run out of
+cross-request sharing. With MTP the engine normally allocates the full
+cache at startup. To grow the target cache on demand during speculation,
+build with `SASS_DEFINES="-DPAGED_KV -DPAGED_MTP"`. Each new round maps
+the input and all potential verify rows before launching the draft. The
+draft layer still uses a separate eager cache; rejected rows stay mapped.
+The state counter in /stats reports the base model. Demand backing can run out of
 VRAM during prefill or generation: `fail_gpu` terminates the process before
 launching the next graph. These runs use 4 KiB GPU pages, even for
 long contexts where eager allocation can use 2 MiB pages.
 
 Run `make test-kv-cover` on Linux x86-64 to check coverage and handle cleanup without a GPU.
+
+## Coalesce decodes on mixed steps
+
+Add `-DQ4_DECODE_FIRST` to a mixed slot build to join separated decode
+runs. Leading prompts keep their place. An intervening prompt moves
+behind the chain and no longer splits it.
+The scheduler still charges the original chunks in round-robin order.
+Read completions by slot ID: the first token of an intervening prompt can
+wait for the decode chain. This changes ordering, not the STEP budget.
+
+## Stream completed slots during a decode chain
+
+On SM86 and SM89, add `-DQ4_SLOT_ASYNC` to `-DQ4_MIXED`. Use
+`--slot-stream` for token IDs or add `-DQ4_HTTP` for `--slot-http` pieces.
+
+```sh
+make BUILD=async SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC"
+python3 -B tests/test_slot_stream.py async/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16
+```
+
+For two or more consecutive decode rows, the engine submits one linked
+chain in reply order, last planned row first. Each argmax signals its own
+completion. The CPU can record and send that slot's result while the GPU
+runs the remaining rows. The engine waits for the last release before it
+restores the links and sends the STEP mask or ACK. A failed write also
+drains the chain. CANCEL and EOF take effect between commands.
+
+This can reduce the wait for the first piece of a STEP. Each intermediate
+row adds a semaphore write. The bundled HTTP server still waits for ACK before
+it finishes a response. This option never starts a future STEP. Single
+rows and prefill stay synchronous. The shared output head in
+`-DQ4_BATCH_HEAD` does not support separate releases. Omit `GGML_COMMON`
+because the GSQ build can stage input embeddings in a shared buffer.
+
+Run `make test-slot-async` on Linux x86-64 without a GPU. The fixture
+advances one simulated argmax at a time and checks pipe writes between
+releases, including slot reuse and output failure.
 
 ## Two-row Q6_K projection (SM86/89)
 
@@ -395,7 +453,8 @@ make test-batch-head
 Build with `-DQ4_MIXED`. A trusted parent drives two private histories by
 default. On SM86/89 choose `--slots 2`, `4`, `8` or `16` at startup.
 SM120 and builds with `-DQ4_BATCH_HEAD` accept only two slots.
-Slot mode disables MTP and requires greedy decoding.
+Slot mode disables MTP and defaults to greedy decoding. For seeded
+top-2 draws on the token stream, see [Slot sampling](#slot-sampling).
 
 Choose the smallest width that can hold the active requests. Extra slots
 let a parent admit work while other requests decode, and cancel one
@@ -430,9 +489,19 @@ another 4 MiB with SERVE_REPLAY for raw prompts (8 MiB total).
 completed decode rows in one submission. `chain` is the largest linked
 group that completed in that STEP, or zero for unlinked work.
 
+Add `-DQ4_ADAPTIVE` to `-DQ4_MIXED` to reduce prefill work when slots
+are decoding. With a mix of prompts and decoders, the budget is the
+chunk limit times the share of configured slots not decoding, rounded
+down. For example, two decoders in four slots leave 256 of 512 tokens.
+The first whole chunk always fits, so a long prompt still makes progress.
+This can spread short prompts across more steps, delaying their first
+token. Steps without decoders keep the normal budget. The optional
+one-step deferral below still takes priority.
+
 Add `-DQ4_BUDGET` to `-DQ4_MIXED` to let **all** planned decode rows
 advance once before the first pending non-final prefill chunk. The next
-STEP must run that entire chunk before any further deferral. Cancelling
+STEP that grants this slot must run that entire chunk before any further
+deferral. A masked-out slot keeps its turn while peers run. Cancelling
 the deferred request clears its turn; cancelling a peer does not. Final
 chunks at the front and prefill-only steps use the normal budget.
 This can bring forward the next token on an active stream at the cost
@@ -454,7 +523,7 @@ also checks K and V addresses as 16 slots grow in different orders.
 Write little-endian u32 triples (operation, zero-based slot, payload length).
 Use a slot below the configured count for every command, including STEP.
 BEGIN (1) admits a free slot with UTF-8 prompt bytes. STEP (2) runs
-one scheduler round. CANCEL (3) releases one. Only BEGIN takes a payload.
+one scheduler round. CANCEL (3) releases one. STEP and CANCEL take no payload.
 Graph initialization caps max-seq at 65,536. Admission also checks the
 65,536-ID slot capacity and requires prompt plus generation to fit max-seq.
 A rejected command emits (0xfffffffe, requested slot) before the normal
@@ -470,6 +539,56 @@ Run `make test-slots` for the CPU fixture. For real weights run
 Insert `compare-prefill` before the engine path to compare each slot's
 token IDs alone and together, on fresh slots and after reuse. Use
 `--max-seq 4096` and the default 512-token prefill chunk.
+
+For independent output limits and stop IDs on `--slot-stream`, send
+`(6, slot, payload_bytes)` instead of BEGIN. The payload contains a
+limit (1–65,536), a stop count (0–8), that many token IDs and the
+nonempty prompt bytes. Integers are little-endian u32s. For example,
+`struct.pack('<5I', 6, 0, 8 + len(prompt), 32, 0) + prompt` requests
+up to 32 tokens in slot 0. Admission reserves space using that limit
+instead of `-n`. A matching ID retires the slot without emitting the ID,
+just like EOS. BEGIN (1) and BEGIN_SEEDED (4) use `-n` and clear any
+prior stop IDs.
+
+On a sampling worker, opcode 6 uses the same default seed as BEGIN (1):
+the CLI `--seed` value or a fresh seed from `getrandom` if you omit it.
+Opcode 6 has no seed field. It never reuses a seed override from
+BEGIN_SEEDED (4), even when you reuse the same slot.
+
+### Slot sampling
+
+Build with `-DQ4_MIXED -DQ4_SLOT_SAMPLE`. Start the worker with a positive
+temperature, `--top-k 2` and the default `--top-p 1`. These settings and the
+repeat penalty apply to every request. Other sampled distributions and
+sampling on `--slot-http` are rejected.
+
+```sh
+make BUILD=build/slot-sample SASS_DEFINES="-DQ4_MIXED -DQ4_SLOT_SAMPLE"
+build/slot-sample/qwen35 -m "$MODEL" --ple-gguf "$PLE" --gpu 0 \
+  --no-think --kv-fp16 --max-seq 1024 --slot-stream --slots 2 -n 16 \
+  --temp 0.8 --top-k 2 --seed 42 --repeat-penalty 1.1
+```
+
+BEGIN (1) starts each request at the CLI seed, or draws a fresh seed with
+`getrandom` if you omit `--seed`. To override the seed for one request, send
+BEGIN_SEEDED (4). Its payload is a little-endian u32 seed followed by the
+nonempty prompt. Count the four seed bytes in the payload length:
+
+```python
+prompt = b"List five flowers."
+frame = struct.pack("<IIII", 4, slot, 4 + len(prompt), seed) + prompt
+```
+
+Replies use the same token and mask pairs. The host sampler draws once
+after the final prompt chunk and once per decode. Each request has its own
+RNG and repeat window over the last 64 committed IDs, including prompt IDs.
+Cancel and reuse restart both, even on a prompt replay hit.
+
+Sampled rows run one at a time because they share the logits buffer.
+`--temp 0` keeps the greedy path and rejects operation 4.
+Run `make test-slot-sampling` for the CPU fixture and CLI checks.
+
+### Slot HTTP
 
 Add `-DQ4_HTTP` to enable a piece stream with per-request limits for
 a local serving process. No HTTP server is required to use the protocol.
@@ -487,6 +606,65 @@ Only BEGIN ACK has a payload: u32 prompt tokens, zero for any rejected
 BEGIN (including context overflow). Other invalid commands send an empty
 ERROR with the requested slot as ID before ACK.
 The parent waits for ACK before issuing another command.
+
+### Backpressure on individual slots
+
+A trusted parent can pause a slow reader without canceling its request.
+Instead of STEP, write four little-endian u32s: `5, 0, 4, ready_mask`.
+Only the slots with a set bit can prefill or decode in this round. The
+reply ends with the usual live mask, including the paused requests. An
+empty mask advances nothing. Bits outside the configured width reject
+the command. An ordinary STEP resumes all requests. This works with
+both slot protocols. Pausing retains the slot and its KV reservation;
+cancel a disconnected reader to return that capacity.
+
+### Continuous batching across layers
+
+Run `make test-wide-plan` on Linux x86-64 to inspect the real scheduler's
+launch chain against a host allocation and submission fixture. Build the
+same path for inference in a fresh directory:
+
+```sh
+make BUILD=build/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" all
+```
+
+Use `--slot-stream --slots 4`, `8` or `16` with `--kv-fp16`. A wide plan
+needs at least three live decode rows. With fewer, the worker submits
+the private chains even if more slots are resident.
+
+Each round packs the live decode rows, keeping a per-request state table.
+Compatible Q5_K, Q8_0 and Q6_K projections share weights. Independent
+recurrent states and attention positions are preserved. By default, experts
+run per row. The plan cache uses membership and attention geometry.
+Layout or capacity mismatches retain the private chain.
+
+`Q4_BATCH_WIDE` enables the full plan, including the cache, reductions,
+recurrent state, attention and QKV projections. It requires `Q4_MIXED`
+and synchronous submission. KV is contiguous by default. Add `Q4_BLOCKS`
+for paged KV. Wide plans do not support `Q4_SLOT_ASYNC` or `GSQ_MMQ`. Leave
+`Q4_BATCH_TRACE` off for timings. With an indexed model, BEGIN rejects
+requests needing more than 2,051 KV rows; the dense plan does not
+maintain a private sparse index for each row. The shared projection path requires
+the checked hybrid layer and tensor layouts. Layer counts come from GGUF.
+
+#### Group IQ4_XS experts across live rows
+
+Add `-DQ4_MOE_WALK -DQ4_WIDE_MOE` to the wide build to group the top
+eight routes per row across 3 to 16 live decode rows. The router still
+scores each row in decode order. The IQ4_XS walk shares Gate and Up
+weights across routes and restores row and rank order for Down.
+The shared expert and residual writes stay per request.
+
+Each layer needs 256 experts, FP32 routers, IQ4_XS Gate and Up, and
+Q4_K or Q5_K Down. The weights must have contiguous rows and 16-byte
+alignment. The expert width must be a multiple of 256. Other layers
+keep the per-row loop. With `-DQ4_BATCH_TRACE`, `moe=1` means at least
+one layer grouped routes.
+
+Add `-DQ4_MOE_X4` to pack each activation once in the idle prefill
+scatter buffer. `make test-wide-plan` checks both variants, including
+mixed layouts and slot replacement. `make test-iq4-walk test-iq4-x4`
+compares emulated outputs with the single-row kernel.
 
 ### Batch the Qwen4 output head on SM86 and SM89
 
@@ -510,3 +688,152 @@ make BUILD=mixed SASS_DEFINES=-DQ4_MIXED
 python3 -B tests/test_slot_stream.py compare-heads mixed/qwen35 pair/qwen35 \
   -m main.gguf --ple-gguf ple.gguf --gpu 0 --no-think --kv-fp16
 ```
+
+## Reusable KV blocks (SM86/89)
+
+Build with `make BUILD=blocks SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS"`
+and run `--slot-stream --slots 16 --kv-fp16 --no-think`. The allocator
+uses the same slot limit as the scheduler. For single-request use,
+disable MTP with `--no-mtp`. This allocator is exclusive with `PAGED_KV`.
+
+Each 256-token block holds both planes of every attention layer. A stable
+per-slot table allows the decode graph to follow noncontiguous blocks.
+Dense QSA prefill resolves each logical K/V row through its plane table,
+including tail rows whose physical blocks may differ within one tile.
+Masked lanes use a valid table entry and skip the data load. Vector,
+striped, flash and SIMT attention also follow the tables. Indexed models
+reject requests needing 2,052 or more KV rows before admission: sparse
+QSA requires contiguous planes.
+
+After the last fence a finished or canceled request drops its references.
+The last reference releases the block. Only `Q4_RADIX` shares blocks.
+
+Before reporting ready, the slot server allocates
+`slots * ceil(max_seq / 256)` blocks. Set e.g. `-DQ4_POOL_BLOCKS=64` to
+cap this pool below full capacity. Each block costs
+`256 * 2 * kvwidth * attention_layers * bytes_per_element` bytes.
+The default trades memory for guaranteed capacity. A mapping failure
+exits at startup; no GPU allocation is attempted by block admission.
+The pool retains the reserved blocks until process exit.
+
+In slot mode BEGIN reserves enough blocks for prompt tokens plus the
+generation limit minus one (the final output is never fed back). A failed
+reservation rejects only that BEGIN before touching the table or free list:
+the stream error or zero-count HTTP ACK leaves the live mask unchanged.
+A generous limit can reserve more memory than an early stop needs.
+Standalone inference still grows on demand and exits on allocation failure.
+
+Run `make test-kv-blocks` for allocation, pool exhaustion, retry and peer isolation.
+To exercise the same pressure on a Qwen4 GPU, cap the process at two blocks.
+The test rejects a two-block peer while slot 0 is live, then admits and reuses
+the remaining block for a smaller prompt.
+
+```sh
+make BUILD=cap SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_POOL_BLOCKS=2"
+python3 tests/test_slot_stream.py check-pool ./cap/qwen35 -m "$MODEL" \
+  --ple-gguf "$PLE" --gpu 0 --kv-fp16 --no-think --slots 2 --max-seq 1024
+```
+
+For prefill cost compare `--bench --no-mtp --prefill-chunk 512` on the same
+model and GPU with and without Q4_BLOCKS. The pp128 case fits in one block;
+pp512 crosses the boundary without switching attention algorithms.
+Run `make test-block-attention` for a bitwise comparison of the contiguous
+and paged kernels on shuffled physical pages. It covers FP16 and FP32
+prefill and vector and striped decode without a GPU.
+
+### Paged KV for wide attention
+
+With `Q4_BATCH_WIDE` and `Q4_BLOCKS`, RoPE stores and attention reads
+use each slot's K/V page tables. Add `Q4_RADIX` to share prefixes.
+Before the scheduler queues a row, it copies a shared partial block
+to a private block. Cached plans read the updated table on each step.
+
+On Linux x86-64, `make test-wide-plan` checks both contiguous and paged
+submissions. To compare paged kernels with flat KV in the SASS emulator:
+
+```sh
+flags="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE -DQ4_BLOCKS -DQ4_RADIX"
+make BUILD=build/flat SASS_DEFINES="" build/flat/kernels.o
+make BUILD=build/wide-paged SASS_DEFINES="$flags" build/wide-paged/kernels.o
+python3 -B tests/test_blocks.py build/flat build/wide-paged
+```
+
+### PagedAttention and the slot radix cache
+
+Add `-DQ4_RADIX` to `-DQ4_MIXED -DQ4_BLOCKS` for SM86/89 slot streams.
+For per-row completions, use `-DQ4_RADIX_ASYNC` **instead of** both
+`-DQ4_RADIX` and `-DQ4_SLOT_ASYNC`. The combined mode reserves completion
+values after the last copy-on-write in a chain. A copy between queued
+rows cannot satisfy a wait for a pending token. The original pair of
+flags remains a build error.
+Add `-DQ4_HTTP` for slot HTTP. BEGIN checks the same worst-case capacity
+as above, but takes credits only. Prefill and decode map physical blocks
+as they reach them. The pool still reserves VRAM at startup. Set
+`Q4_POOL_BLOCKS` to limit it. By default, an expected cache hit cannot pay for admission.
+Once two live slots share a full block, the duplicate credit becomes
+available to later requests. Each writable tail keeps its own credit.
+
+Add `-DQ4_RADIX_CREDIT` to retry a shortfall at BEGIN. The engine walks
+exact cached chunks from the root until it can cover the shortfall.
+Each chunk must end on a 256-token boundary and every block must still
+belong to a live slot. Use `--prefill-chunk 256` or `512`. An incomplete
+block or a cache entry alone cannot supply credit. For example, two
+300-token prompts with the same first 256 IDs and an eight-token limit
+fit in three blocks once the first slot finishes its first 256-token STEP.
+
+BEGIN attaches those blocks immediately and pins the checkpoint path
+until the slot consumes the last attached chunk or cancels. This can
+leave fewer nodes for other prompts. Each STEP still restores one
+checkpoint per matching row. `--slot-trace` reports `Q4_RADIX credit`
+once per admission that needed shared blocks.
+
+Each radix edge matches one complete prefill chunk under its parent,
+including the exact token IDs and count. A shorter last chunk cannot
+match the start of a longer one. A hit attaches the cached K/V blocks
+and restores DeltaNet convolution and recurrent state, PLE history,
+both previous IDs and the last residual. The engine still runs the head
+and commits the same scheduler row. Before appending to a shared partial
+block, it copies the block into a private mapping. Decode never publishes
+new edges.
+
+Check shared-tail copies, cancellation and refill without a GPU:
+
+```sh
+make -sj2 test-slot-radix
+nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DQ4_SLOT_ASYNC -o build/async-radix.o tests/slot_radix.asm
+ld -static -nostdlib -z noexecstack -o build/async-radix build/async-radix.o build/slot-scheduler.o build/syscalls.o
+python3 -B tests/test_slot_radix.py async build/cold build/async-radix
+```
+
+The cache holds up to `Q4_RADIX_NODES` checkpoints (default 4, range 1–256).
+Each needs `nlinear * (conv_bytes + ssm_bytes) + 40 * hc_dim` extra VRAM
+bytes before rounding. If allocation fails, the engine uses fewer nodes
+or runs cold. A path longer than the node budget runs its suffix cold.
+Node pressure evicts the least recently used leaf. Page pressure prefers
+the oldest leaf that frees a page immediately, falling back to ordinary
+leaf LRU if all leaves are pinned. Live slots retain their references.
+For repeated prefixes interleaved with one-off scans, add
+`-DQ4_RADIX_HOT`. A hit advances that leaf's eviction rank by the number
+of checkpoints actually allocated. Further hits refresh the window
+without accumulating credit. A miss can still displace it, and physical
+page pressure still prefers a leaf that releases storage immediately.
+This can retain a previously hot prefix over a more recent unique one.
+Eviction can also make a tail private without copying it. Cancellation
+returns unused credits and drops slot references. Cached prompts can
+outlive cancellation. Use one process per trust boundary.
+`--slot-trace` reports `Q4_RADIX map`, `hit`, `cow` and
+`evict` events on stderr.
+
+Compare greedy IDs and live masks on a GPU with the same weights and
+prefill settings. The test uses two slots and 192-token chunks.
+
+```sh
+flags="-DQ4_MIXED -DQ4_BLOCKS"
+make BUILD=build/cold SASS_DEFINES="$flags"
+make BUILD=build/paged SASS_DEFINES="$flags -DQ4_RADIX"
+python3 -B tests/test_slot_radix.py gpu build/cold/qwen35 build/paged/qwen35 \
+  -m "$MODEL" --ple-gguf "$PLE" --gpu 0 --no-think --kv-fp16
+```
+
+Run `make test-slot-radix` on Linux x86-64 to exercise the real scheduler and page
+tables with a CPU copy backend, six physical blocks and a no-snapshot fallback.

@@ -14,9 +14,11 @@ from codec import Control, assemble, encode, instructions
 from hazards import audit
 from images import inventory, read_image
 import kepler
+import maxwell
+import maxwell_hazards
 import pascal
 
-ARCHES = ["SM37", "SM61", "SM70", "SM86", "SM89"]
+ARCHES = ["SM37", "SM50", "SM61", "SM70", "SM86", "SM89"]
 
 
 def differential(image, arch, executable):
@@ -76,6 +78,26 @@ def verify_pascal(image, oracle=None):
                 counts={}, findings=[], audit="not available for SM61")
 
 
+def verify_maxwell(image, oracle=None):
+    """Round trip, nvdisasm check and scheduling audit for Maxwell SM50 (32-byte bundles)."""
+    for start, name in image.entries:
+        if start % 32:
+            raise ValueError(f"{image.path}: SM50 kernel {name} does not start a 32-byte bundle")
+    ops = list(maxwell.instructions(image.data))
+    if maxwell.assemble("\n".join(op.text() for op in ops)) != image.data:
+        raise ValueError(f"{image.path}: textual round trip lost instruction bits")
+    if oracle:
+        maxwell.differential(image.data, image.path, oracle)
+    findings = []
+    for i, (start, name) in enumerate(image.entries):
+        stop = image.entries[i+1][0] if i+1 < len(image.entries) else len(image.data)
+        for f in maxwell_hazards.audit([op for op in ops if start <= op.pc < stop], image.raw):
+            findings.append(dict(kernel=name, **asdict(f)))
+    return dict(path=str(image.path), kernels=len(image.entries), slots=len(ops),
+                roundtrip_bytes=len(image.data), nvdisasm=bool(oracle),
+                counts=dict(Counter(f["code"] for f in findings)), findings=findings)
+
+
 def verify(image, arch, oracle=None):
     if not image.data:
         raise ValueError(f"{image.path}: empty SASS image")
@@ -83,6 +105,8 @@ def verify(image, arch, oracle=None):
         return verify_kepler(image, oracle)
     if arch == "SM61":
         return verify_pascal(image, oracle)
+    if arch == "SM50":
+        return verify_maxwell(image, oracle)
     ops = list(instructions(image.data, arch=arch))
     source = "\n".join(op.text(arch) for op in ops)
     if assemble(source, arch=arch) != image.data:
@@ -116,18 +140,28 @@ def main():
     args = p.parse_args()
     if args.command == "asm":
         source = args.input.read_text()
-        code = (kepler.assemble(source) if args.arch == "SM37"
-                else pascal.assemble(source) if args.arch == "SM61"
-                else assemble(source, arch=args.arch))
+        if args.arch == "SM37":
+            code = kepler.assemble(source)
+        elif args.arch == "SM50":
+            code = maxwell.assemble(source)
+        elif args.arch == "SM61":
+            code = pascal.assemble(source)
+        else:
+            code = assemble(source, arch=args.arch)
         args.output.write_bytes(code)
         return 0
     if args.command == "dis":
         image = read_image(args.input)
         if image is None:
             raise ValueError(f"{args.input}: no embedded SASS")
-        decoded = (kepler.instructions(image.data) if args.arch == "SM37"
-                   else pascal.instructions(image.data) if args.arch == "SM61"
-                   else instructions(image.data, arch=args.arch))
+        if args.arch == "SM37":
+            decoded = kepler.instructions(image.data)
+        elif args.arch == "SM50":
+            decoded = maxwell.instructions(image.data)
+        elif args.arch == "SM61":
+            decoded = pascal.instructions(image.data)
+        else:
+            decoded = instructions(image.data, arch=args.arch)
         output = "".join(i.text(args.arch) + "\n" for i in decoded)
         if args.output:
             args.output.write_text(output)

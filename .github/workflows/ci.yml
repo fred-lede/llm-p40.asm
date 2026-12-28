@@ -127,7 +127,7 @@ jobs:
   engine:
     name: 00-engine (Linux x86-64)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - name: Install toolchain
@@ -169,7 +169,7 @@ jobs:
         run: make -C 00-engine/runtime/ops test-programs
       - name: Probe malformed GGUFs with the op runtime (no GPU)
         run: make -C 00-engine/runtime/ops test-probe
-      - name: Compare the op runtime's launch stream with asm-llm-gpu --kv-fp16 (no GPU)
+      - name: Compare the op runtime's launch stream with asm-llm-gpu --kv-fp16 and qwen35 (no GPU)
         run: make -C 00-engine/runtime/ops test-trace
       - name: Test Safetensors shard merge
         run: python3 -B scripts/test_merge_safetensors.py
@@ -258,7 +258,7 @@ jobs:
         working-directory: 00-engine/kernels/sm86/dense
         run: make -j2 BUILD=build/sm120 SASS_DEFINES=-DSASS_SM120 verify-sse2
 
-  # Check the SM37 (Tesla K80) SASS toolchain against a pinned CUDA 11.4
+  # Check the SM37 (Tesla K80) and SM50 (Maxwell) SASS toolchains against a pinned CUDA 11.4
   # nvdisasm and ptxas. Archive checksums come from NVIDIA's
   # redistrib_11.4.4.json. These tools are test-only; no GPU is needed.
   engine-sm37:
@@ -301,6 +301,12 @@ jobs:
           NVDISASM_SM37: ${{ runner.temp }}/cuda114/nvdisasm
           PTXAS_SM37: ${{ runner.temp }}/cuda114/ptxas
         run: python3 -B -m unittest -v test_toolchain.KeplerTests
+      - name: Test the SM50 codec against nvdisasm, and the reference kernels against ptxas
+        working-directory: 00-engine/tools/sass-toolchain
+        env:
+          NVDISASM_SM50: ${{ runner.temp }}/cuda114/nvdisasm
+          PTXAS_SM50: ${{ runner.temp }}/cuda114/ptxas
+        run: python3 -B -m unittest -v test_toolchain.MaxwellTests
       - name: Test the SM37 emulator on SASS that ptxas compiles, against NumPy
         working-directory: 00-engine/tools/sass-toolchain
         env:
@@ -487,6 +493,12 @@ jobs:
           python3 scripts/test_sampling_cdf.py
           make test-q4
           make test-q8r
+      - name: Test Phase 1 Ternary Bonsai kernels, GGUF import and inference
+        run: |
+          make inference-qwen35 build/test_ternary
+          python3 scripts/ternary_kernel_test.py build/test_ternary
+          python3 scripts/test_ternary_bonsai_import.py
+          python3 scripts/test_ternary_bonsai_runtime.py build/asm-llm-qwen35 --legacy-engine build/asm-llm
       - name: Kernel is a valid Multiboot 1 image
         run: |
           sudo apt-get install -y --no-install-recommends grub-common

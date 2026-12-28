@@ -2449,6 +2449,11 @@ KERNEL %1
 GEMV_Q6K_BN k_gemv_q6k_b4, 4
 GEMV_Q6K_BN k_gemv_q6k_b2, 2
 
+%ifdef Q4_MOE_X4
+%ifndef Q4_MOE_WALK
+    %error "Q4_MOE_X4 requires Q4_MOE_WALK"
+%endif
+%endif
 %ifdef Q4_MOE_WALK
 %ifdef SASS_SM120
     %error "Q4_MOE_WALK requires SM86"
@@ -3671,12 +3676,12 @@ KERNEL k_idx_group_union
     ; Step 1: zero smem_rows[0..n_pool_real-1] (u16 at offset 64, CTA-uniform loop!)
     S_MOV_I             R14, 0, CTRL_ALU(6)
 .gu_zero:
-    S_ISETP_U32_R       CMP_GE, P0, R14, R13, CTRL_YLD(13)
+    S_ISETP_U32_R       CMP_GE, P0, R14, R13, CTRL_WAIT_YLD(WB120(16), 13)
     S_BRA               .gu_zero_done, PRED_P0, CTRL_ALU(5)
     S_IADD3_R           R15, R14, R0, RZ, CTRL_ALU(6)
     S_ISETP_U32_R       CMP_LT, P1, R15, R13, CTRL_YLD(13)
     S_SHL_I             R15, R15, 1, CTRL_ALU(6)
-    S_STS_U16           R15, 64, RZ, CTRL_ALU(1), PRED_P1
+    S_STS_U16           R15, 64, RZ, CTRL_RD(RB120(4), 1), PRED_P1
     S_IADD3_I           R14, R14, 256, RZ, CTRL_ALU(6)
     S_BRA               .gu_zero, PRED_PT, CTRL_ALU(5)
 .gu_zero_done:

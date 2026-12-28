@@ -1,13 +1,53 @@
 bits 64
 default rel
 %define CHUNK 512
+%ifdef Q4_RADIX_ASYNC
+%define Q4_RADIX 1
+%define Q4_SLOT_ASYNC 1
+%elifdef Q4_RADIX
+%ifdef Q4_SLOT_ASYNC
+%fatal "Q4_RADIX requires synchronous decode; omit Q4_SLOT_ASYNC or replace both flags with Q4_RADIX_ASYNC"
+%endif
+%endif
+%ifdef Q4_SLOT_ASYNC
+%ifndef Q4_MIXED
+%fatal "Q4_SLOT_ASYNC requires Q4_MIXED"
+%endif
+%ifdef SASS_SM120
+%fatal "Q4_SLOT_ASYNC requires SM86 or SM89 linked graphs"
+%endif
+%ifdef Q4_BATCH_HEAD
+%fatal "Q4_SLOT_ASYNC requires a separate argmax tail per slot"
+%endif
+%ifdef QWEN4_GSQ
+%fatal "Q4_SLOT_ASYNC requires private input staging; omit GGML_COMMON"
+%endif
+%endif
 %ifdef Q4_HTTP
 %ifndef Q4_MIXED
 %error Q4_HTTP requires Q4_MIXED
 %endif
 %endif
+%ifdef Q4_SLOT_SAMPLE
+%ifndef Q4_MIXED
+%fatal "Q4_SLOT_SAMPLE requires Q4_MIXED"
+%endif
+%endif
 %include "p20_flags.inc"
 %include "nvrm_consts.inc"
+%ifdef Q4_RADIX_CREDIT
+%ifndef Q4_RADIX
+%error Q4_RADIX_CREDIT requires Q4_RADIX
+%endif
+%endif
+%ifdef Q4_RADIX
+%ifndef Q4_MIXED
+%error Q4_RADIX requires Q4_MIXED
+%endif
+%ifndef Q4_BLOCKS
+%error Q4_RADIX requires Q4_BLOCKS
+%endif
+%endif
 extern gpu_init,gpu_alloc,gpu_fill_qmd_base,gpu_submit_compute,gpu_wait_u64,gpu_dma_copy,g_gpu
 %ifdef SASS_SM120
 extern gpu_qmd_to_v5
@@ -174,6 +214,9 @@ usage: db 'qwen35 -m MODEL --gpu N [-p TEXT | --chat | --token ID | --input-ids 
     db '  [--temp T] [--top-k K] [--top-p P] [--seed N] [--repeat-penalty R]',10
 %ifdef Q4_MIXED
     db '  [--slot-stream [--slots N] [--slot-trace]]',10
+%ifdef Q4_SLOT_SAMPLE
+    db '  Slot sampling: --slot-stream --temp T --top-k 2 [--top-p 1] [--seed N]',10
+%endif
 %endif
     db '  [--inspect | --upload | --tokenize | --detokenize | --dump-logits | --bench]',10,0
 hmma_opt: db '--prefill-hmma',0
@@ -513,9 +556,16 @@ _start:
     call sys_write_str
     jmp success
 .allocate:
+%ifdef Q4_SLOT_SAMPLE
+    cmp byte [slots_on],0
+    jne .graph                       ; seed each slot at admission
+%endif
     call init_sampling
 %ifdef RESIDENT_TOP2
     call init_resident_top2
+%endif
+%ifdef Q4_SLOT_SAMPLE
+.graph:
 %endif
     call graph_alloc
 %ifdef Q4_MIXED
@@ -588,6 +638,11 @@ number_limited:
 usage_error:
     lea rdi,[usage]
 fatal:
+%ifdef Q4_SLOT_ASYNC
+    push rdi
+    call slot_drain
+    pop rdi
+%endif
     call sys_write_str
 %ifdef PAGED_KV
     call kv_release

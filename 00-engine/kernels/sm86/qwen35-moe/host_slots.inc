@@ -5,6 +5,9 @@ section .rodata
 slots_opt: db '--slot-stream',0
 slot_count_opt: db '--slots',0
 slot_trace_opt: db '--slot-trace',0
+%ifdef Q4_SLOT_ASYNC
+slot_ignore_pipe: dq 1,0,0,0
+%endif
 %ifdef Q4_HTTP
 %include "host_slot_http.inc"
 %endif
@@ -22,12 +25,24 @@ slot_req: resd 3
 slot_out: resd 2
 slot_arena: resq 1
 slot_rows: resb SLOT_MAX*work_size
+%ifdef Q4_DECODE_FIRST
+slot_prompts: resb SLOT_MAX*work_size
+%endif
 slot_cursor: resq 1
 slot_end: resq 1
 slot_idptr: resq 1
+%ifdef Q4_SLOT_SAMPLE
+slot_default_seed: resq 1
+slot_begin_seed: resd 1
+alignb 8
+%endif
 slot_left: resq SLOT_MAX
 slot_token: resd SLOT_MAX
 slot_prompt: resd SLOT_MAX
+slot_quota: resq 1
+slot_policy: resd 2
+slot_stops: resd SLOT_MAX*8
+slot_nstop: resd SLOT_MAX
 %define SLOT_IDS 65536
 slot_ids: resd SLOT_MAX*SLOT_IDS
 %ifdef SERVE_REPLAY
@@ -54,6 +69,21 @@ slot_check_options:
     cmp dword [slot_count],0
     jne usage_error
 .default:
+%ifdef Q4_SLOT_SAMPLE
+    cmp byte [slots_on],0
+    je .width
+    cmp dword [temperature],0
+    je .width
+    cmp byte [slots_on],1
+    jne usage_error
+    cmp dword [sample_k],2
+    jne usage_error
+    cmp dword [sample_p],0x3f800000
+    jne usage_error
+    mov rax,[rng_state]
+    mov [slot_default_seed],rax
+.width:
+%endif
     cmp dword [slot_count],0
     jne .done
     mov dword [slot_count],2
@@ -93,11 +123,17 @@ slot_select:
     SLOT_FIELD rope_va,8
     SLOT_FIELD s_ple_emb,8
 %endif
+%ifdef Q4_BATCH_WIDE
+slot_state_base equ slot_offset
+%endif
     SLOT_FIELD state_ptrs,1024
 %ifdef PAGED_KV
     SLOT_FIELD kv_backed,8
 %endif
     SLOT_FIELD position,8
+%ifdef Q4_SLOT_SAMPLE
+    SLOT_FIELD rng_state,8
+%endif
     SLOT_FIELD s_ple_hist,8
     SLOT_FIELD ple_prev,8
     SLOT_FIELD dec_pool,8
@@ -119,12 +155,25 @@ section .text
 slot_loop:
     cmp byte [is_qwen4],1
     jne usage_error
+%ifndef Q4_SLOT_SAMPLE
     cmp dword [temperature],0
     jne usage_error
+%endif
     cmp qword [ids_file],0
     jne usage_error
     cmp qword [gen_count],0
     je usage_error
+%ifdef Q4_SLOT_ASYNC
+    ; A closed pipe must return EPIPE so we can fence before teardown.
+    mov eax,13
+    mov edi,13
+    mov esi,slot_ignore_pipe
+    xor edx,edx
+    mov r10d,8
+    syscall
+    test eax,eax
+    js usage_error
+%endif
 .allocate:
     mov edi,[slot_current]
     inc edi
@@ -165,7 +214,18 @@ slot_loop:
     call build_decode_graph
     jmp .allocate
 .scheduler:
+%ifdef Q4_BLOCKS
+    ; Allocate before publishing readiness. BEGIN never calls the driver.
+    mov edi,[max_seq]
+    add edi,255
+    shr edi,8
+    imul edi,[slot_count]
+    call kv_reserve_pool
+%endif
     ; Set up the scheduler only after every slot owns its required GPU resources.
+%ifdef Q4_BATCH_WIDE
+    call wide_init
+%endif
     mov edx,[max_seq]
     lea edi,[rdx+15]
     shr edi,4
@@ -186,8 +246,16 @@ slot_read:
     test eax,eax
     jz success
     js usage_error
+%ifdef Q4_SLOT_SAMPLE
+    cmp dword [slot_req],4
+    je slot_seeded_begin
+%endif
     cmp dword [slot_req],1
     je slot_begin
+    cmp dword [slot_req],5
+    je slot_ready
+    cmp dword [slot_req],6
+    je slot_policy_begin
     cmp dword [slot_req+8],0
     jne slot_discard
     mov edi,[slot_req+4]
@@ -232,6 +300,42 @@ slot_reject:
     js usage_error
     jmp slot_done
 
+; ID stream only. Consume the fixed prefix first so a bad stop count
+; drains just this frame. Never overwrite a busy slot's policy.
+slot_policy_begin:
+    cmp byte [slots_on],1
+    jne slot_discard
+    cmp dword [slot_req+8],8
+    jbe slot_discard
+    mov edi,slot_policy
+    mov esi,8
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+    sub dword [slot_req+8],8
+    mov eax,[slot_policy]
+    test eax,eax
+    jz slot_discard
+    cmp eax,SLOT_IDS
+    ja slot_discard
+    mov [slot_quota],rax
+    cmp dword [slot_policy+4],8
+    ja slot_discard
+    jmp slot_begin.check
+
+%ifdef Q4_SLOT_SAMPLE
+slot_seeded_begin:
+    cmp dword [temperature],0
+    je slot_discard
+    cmp dword [slot_req+8],4
+    jbe slot_discard
+    sub dword [slot_req+8],4
+    mov edi,slot_begin_seed
+    mov esi,4
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+%endif
 slot_begin:
 %ifdef Q4_HTTP
     cmp byte [slots_on],2
@@ -242,11 +346,29 @@ slot_begin:
     jae slot_discard
 .length:
 %endif
+    mov rax,[gen_count]
+    mov [slot_quota],rax
+    mov dword [slot_policy+4],0
+.check:
     mov edi,[slot_req+4]
     cmp edi,[slot_count]
     jae slot_discard
     bt [slot_live],edi
     jc slot_discard
+    mov esi,[slot_policy+4]
+    mov [slot_nstop+rdi*4],esi
+    test esi,esi
+    jz .prompt
+    shl esi,2
+    cmp esi,[slot_req+8]
+    jae slot_discard
+    sub [slot_req+8],esi
+    shl edi,5
+    add edi,slot_stops
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+.prompt:
     mov esi,[slot_req+8]
     test esi,esi
     jz slot_reject
@@ -288,12 +410,45 @@ slot_begin:
     jz slot_reject
     cmp rdx,SLOT_IDS
     ja slot_reject
-    mov rax,[gen_count]
+    mov rax,[slot_quota]
     mov rcx,rdx
     add rcx,rax
     jc slot_reject
     cmp rcx,[max_seq]
     ja slot_reject
+%ifdef Q4_BLOCKS
+    ; The last emitted token is never fed back. Reserve before publishing
+    ; the live bit or replacing a replay entry, outside any queued chain.
+    lea rdi,[rcx-1]
+    push r8
+%ifdef Q4_RADIX
+%ifdef Q4_RADIX_CREDIT
+    mov esi,text_ids
+%ifdef SERVE_REPLAY
+    test r8d,r8d
+    jz .reserve
+    imul esi,[slot_current],SLOT_IDS*4
+    add esi,slot_ids
+.reserve:
+%endif
+%endif
+    call radix_admit
+%else
+    call kv_try_cover
+%endif
+    pop r8
+    jc slot_reject
+    mov rdx,[processed]
+    mov rax,[slot_quota]
+%elifdef Q4_BATCH_WIDE
+    ; The dense plan has no per-slot sparse index. The final output
+    ; is never fed back, so at most rcx-1 KV rows will be read.
+    cmp byte [q4_has_indexer],0
+    je .dense_ready
+    cmp rcx,2052
+    ja slot_reject
+.dense_ready:
+%endif
     mov edi,[slot_current]
     mov [slot_left+rdi*8],rax
     bts [slot_live],edi
@@ -321,11 +476,21 @@ slot_begin:
     mov rdi,[slot_arena]
     mov esi,[slot_current]
     mov edx,[processed]
-    mov ecx,[gen_count]
+    mov ecx,[slot_quota]
     dec ecx
     call sb_admit
     test rax,rax
     jnz usage_error
+%ifdef Q4_SLOT_SAMPLE
+    mov rax,[slot_default_seed]
+    cmp dword [slot_req],4
+    jne .seed
+    mov eax,[slot_begin_seed]
+    inc rax                         ; same u32 seed mapping as --seed
+.seed:
+    mov [rng_state],rax
+    call init_sampling
+%endif
     jmp slot_done
 
 section .bss
@@ -337,15 +502,49 @@ slot_largest: resd 1
 pair_hold: resb 1
 alignb 8
 slot_queued: resd 1
+%ifdef Q4_SLOT_ASYNC
+slot_inflight: resd 1
+%endif
 slot_roots: resq SLOT_MAX
 slot_tails: resq SLOT_MAX
 %endif
 section .text
+; A one-round grant leaves parked requests admitted, including their KV.
+slot_ready:
+    cmp dword [slot_req+4],0
+    jne slot_discard
+    cmp dword [slot_req+8],4
+    jne slot_discard
+    mov edi,slot_req+8
+    mov esi,4
+    call abi_read_exact
+    cmp eax,1
+    jne usage_error
+    mov eax,[slot_req+8]
+    mov ecx,[slot_count]
+    shr eax,cl
+    jnz slot_reject
+    cmp dword [slot_req+8],0
+    je slot_done
 slot_step:
     mov dword [slot_prefills],0
     mov dword [slot_decodes],0
     mov dword [slot_largest],0
     mov rdi,[slot_arena]
+%ifdef Q4_BUDGET
+    ; Other ready prompts can move the cursor while this one is parked.
+    mov ecx,[slot_owed]
+    test ecx,ecx
+    jz .plan
+    dec ecx
+    cmp dword [slot_req],5
+    jne .restore_turn
+    bt [slot_req+8],ecx
+    jnc .plan
+.restore_turn:
+    mov [rdi+arena.cursor],ecx
+.plan:
+%endif
     mov esi,slot_rows
     mov edx,[slot_count]
     mov r8d,[prefill_limit]
@@ -361,11 +560,69 @@ slot_step:
     call sb_plan
     cmp rax,SLOT_MAX
     ja usage_error
+    cmp dword [slot_req],5
+    jne .all
+    ; Compact before budgeting or inspecting the next row for a link.
+    mov r8d,[slot_req+8]
+    mov esi,slot_rows
+    mov edi,esi
+    mov edx,eax
+    xor eax,eax
+.filter:
+    test edx,edx
+    jz .all
+    dec edx
+    mov ecx,[rsi+work.slot]
+    bt r8d,ecx
+    jnc .park
+    mov ecx,work_size/8
+    rep movsq
+    inc eax
+    jmp .filter
+.park:
+    add esi,work_size
+    jmp .filter
+.all:
+%ifdef Q4_ADAPTIVE
+    ; Scale the shared prefill budget by the fraction of slots not
+    ; decoding. Always admit the first whole chunk, even at saturation.
+    cmp eax,2
+    jb .planned
+    mov ecx,eax
+    mov esi,slot_rows
+    xor edi,edi
+    mov r8d,[slot_count]
+.count:
+    cmp dword [rsi+work.kind],SB_DECODE
+    jne .prompt
+    dec r8d
+    jmp .advance
+.prompt:
+    test edi,edi
+    cmovz edi,[rsi+work.count]
+.advance:
+    add esi,work_size
+    dec ecx
+    jnz .count
+    test edi,edi
+    jz .planned
+    cmp r8d,[slot_count]
+    je .planned
+    mov ecx,eax
+    mov eax,[prefill_limit]
+    imul eax,r8d
+    xor edx,edx
+    div dword [slot_count]
+    cmp eax,edi
+    cmovb eax,edi
+    mov [slot_budget],eax
+    mov eax,ecx
+.planned:
+%endif
 %ifdef Q4_BUDGET
     ; Zero budget lets all decodes run and parks the cursor on the
-    ; first prefill. That slot gets the full budget on the next STEP.
+    ; first prefill. Keep its turn until it runs or is cancelled.
     cmp dword [slot_owed],0
-    mov dword [slot_owed],0
     jne .normal
     cmp eax,2
     jb .normal
@@ -399,6 +656,48 @@ slot_step:
     mov dword [slot_budget],0
 .normal:
 %endif
+%ifdef Q4_DECODE_FIRST
+    ; Leave leading prompts and the first decode run in place. Only
+    ; prompts between decodes can split a chain.
+    mov r8d,eax
+    mov esi,slot_rows
+.leading:
+    cmp r8d,3
+    jb .ordered
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .chain
+    add esi,work_size
+    dec r8d
+    jmp .leading
+.chain:
+    add esi,work_size
+    dec r8d
+    cmp r8d,2
+    jb .ordered
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .chain
+    ; Compact remaining decodes. Keep prompt order for budget rotation.
+    mov edi,esi
+    mov edx,slot_prompts
+.partition:
+    mov ecx,work_size
+    cmp dword [rsi+work.kind],SB_DECODE
+    je .ready
+    xchg edi,edx
+    rep movsb
+    xchg edi,edx
+    jmp .partition_next
+.ready:
+    rep movsb
+.partition_next:
+    dec r8d
+    jnz .partition
+    mov esi,slot_prompts
+    mov ecx,edx
+    sub ecx,esi
+    rep movsb
+.ordered:
+%endif
     imul rax,work_size
     add rax,slot_rows
     mov [slot_end],rax
@@ -429,6 +728,11 @@ slot_step:
     je .prefill
 %ifndef SASS_SM120
     mov byte [pair_hold],0
+%ifdef Q4_SLOT_SAMPLE
+    ; A linked peer would overwrite the shared logits before the host draw.
+    cmp dword [temperature],0
+    jne .decode
+%endif
     lea rcx,[rax+work_size]
     cmp rcx,[slot_end]
     jae .decode
@@ -470,6 +774,9 @@ slot_step:
     mov rax,[slot_cursor]
     mov edi,[rax+work.slot]
     call slot_select
+%ifdef Q4_SLOT_ASYNC
+    call slot_wait_row
+%endif
     mov rax,[state_va]
     mov eax,[rax+12]
     jmp .record
@@ -486,10 +793,21 @@ slot_step:
     lea rsi,[rsi+rcx*4+slot_ids]
     mov [slot_idptr],rsi
     mov edx,[rax+work.count]
+%ifdef Q4_RADIX
+    call radix_prefill
+%else
     call forward
+%endif
     call slot_complete
     inc dword [slot_prefills]
     mov edi,[slot_current]
+%ifdef Q4_BUDGET
+    lea ecx,[rdi+1]
+    cmp [slot_owed],ecx
+    jne .not_owed
+    mov dword [slot_owed],0
+.not_owed:
+%endif
     mov rax,[position]
     cmp eax,[slot_prompt+rdi*4]
     jb .next
@@ -507,10 +825,54 @@ slot_complete:
     jnz usage_error
     ret
 
+%ifdef Q4_SLOT_SAMPLE
+slot_sample:
+    cmp dword [repeat_penalty],0x3f800000
+    je sample_logits
+    ; sb_complete committed this row, including the last input to decode.
+    push rbx
+    mov ebx,[position]
+    sub ebx,64
+    jnc .history
+    xor ebx,ebx
+.history:
+    mov rdi,[slot_arena]
+    mov esi,[slot_current]
+    mov edx,ebx
+    call sb_token
+    test rax,rax
+    js usage_error
+    mov [sample_history+rbx*4],eax
+    inc ebx
+    cmp ebx,[position]
+    jb .history
+    pop rbx
+    jmp sample_logits
+%endif
+
 slot_emit:
+%ifdef Q4_SLOT_SAMPLE
+    cmp dword [temperature],0
+    je .ready
+    call slot_sample
+.ready:
+%endif
     mov edi,[slot_current]
     cmp eax,[tok_end]
     je .retire
+    mov ecx,[slot_nstop+rdi*4]
+    test ecx,ecx
+    jz .send
+    mov edx,edi
+    shl edx,5
+    add edx,slot_stops
+.stop:
+    dec ecx
+    cmp eax,[rdx+rcx*4]
+    je .retire
+    test ecx,ecx
+    jnz .stop
+.send:
     mov [slot_token+rdi*4],eax
 %ifdef Q4_HTTP
     cmp byte [slots_on],2
@@ -542,6 +904,11 @@ slot_release:
     mov dword [slot_owed],0
 .release:
 %endif
+%ifdef Q4_BLOCKS
+    push rdi
+    call kv_release
+    pop rdi
+%endif
     btr [slot_live],edi
     mov esi,edi
     mov rdi,[slot_arena]
@@ -569,17 +936,65 @@ slot_done:
 %ifdef Q4_BATCH_HEAD
 %include "host_batch_head.inc"
 %endif
-; RDI = tail of the current private graph. Only the final argmax signals.
+; RDI = tail of the current private graph.
 slot_queue_decode:
     mov ecx,[slot_queued]
     mov rax,[dec_pool]
     mov [slot_roots+rcx*8],rax
     mov [slot_tails+rcx*8],rdi
+%ifdef Q4_BATCH_WIDE
+    mov eax,[slot_current]
+    mov [wide_ids+rcx*4],eax
+    mov rax,[state_va]
+    mov [wide_states+rcx*8],rax
+%endif
     cmp byte [pair_hold],0
     je .submit
     inc dword [slot_queued]
     ret
 .submit:
+%ifdef Q4_SLOT_ASYNC
+    ; The wire order is last row first. Keep each argmax's SYSMEMBAR
+    ; release enabled, with increasing payloads on the shared semaphore.
+    mov rdi,[slot_roots+rcx*8]
+    mov rsi,[sequence]
+%ifdef Q4_RADIX
+    ; Tail copies can complete on this semaphore between staged rows.
+    ; Only the last reservation is newer than every copy. Use it for
+    ; the first release and reserve the rest of the chain after it.
+    add [sequence],rcx
+%else
+    sub rsi,rcx
+%endif
+.link:
+    mov rdx,[slot_tails+rcx*8]
+    mov rax,[slot_roots+rcx*8-8]
+    shr rax,8
+    mov [rdx+104],rsi
+    mov [rdx+QMD_DEP0_PTR_OFF],eax
+    or dword [rdx+QMD_DEP0_CTRL_OFF],QMD_DEP0_LINK
+    inc rsi
+    dec ecx
+    jnz .link
+    mov rdx,[slot_tails]
+    mov [rdx+104],rsi
+    sfence
+    mov byte [dec_inv_all],1
+    call submit_decode
+    mov ecx,[slot_queued]
+    mov [slot_inflight],ecx
+    call slot_wait_row
+%else
+%ifdef Q4_BATCH_WIDE
+    cmp ecx,2                      ; queued peers, excluding this last row
+    jb .chain
+    cmp byte [body_enabled],0
+    je .chain
+    call submit_wide
+    jnc .completed
+    mov ecx,[slot_queued]
+.chain:
+%endif
     mov rdi,[slot_roots]
 %ifdef Q4_BATCH_HEAD
     cmp qword [batch_head_pool],0
@@ -613,6 +1028,7 @@ slot_queue_decode:
 .completed:
     mov byte [dec_inv_all],1
     sfence
+%endif
     mov eax,[slot_queued]
     inc eax
     cmp eax,[slot_largest]
@@ -620,6 +1036,36 @@ slot_queue_decode:
     mov [slot_largest],eax
 .done:
     ret
+%ifdef Q4_SLOT_ASYNC
+slot_wait_row:
+    mov ecx,[slot_queued]
+    test ecx,ecx
+    jz slot_drain
+    mov rdi,[ctrl]
+    add rdi,0x2000
+    mov rsi,[sequence]
+    sub rsi,rcx
+    jmp gpu_wait_u64
+
+slot_drain:
+    cmp dword [slot_inflight],0
+    je .done
+    mov rdi,[ctrl]
+    add rdi,0x2000
+    mov rsi,[sequence]
+    call gpu_wait_u64
+    mov ecx,[slot_inflight]
+.restore:
+    mov rdx,[slot_tails+rcx*8]
+    and dword [rdx+QMD_DEP0_CTRL_OFF],~QMD_DEP0_LINK
+    dec ecx
+    jnz .restore
+    sfence
+    mov byte [dec_inv_all],1
+    mov dword [slot_inflight],0
+.done:
+    ret
+%endif
 %endif
 
 section .data

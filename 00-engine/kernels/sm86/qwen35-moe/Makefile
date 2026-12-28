@@ -50,6 +50,7 @@ $(BUILD)/swiglu_q8.inc: $(BASE)/kernels_prefill_sm86.asm Makefile | $(BUILD)
 # The dense pack's K-quant IMMA prefill GEMM core and its GGUF-block loaders.
 $(BUILD)/kq_imma.inc: $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc Makefile | $(BUILD)
 	cat $(BASE)/q4k/kernels_kq_imma_sm86.inc $(BASE)/q4k/kernels_kq_gguf_sm86.inc $(BASE)/q4k/kernels_mv_gguf_sm86.inc | awk '{ if ($$0 == "align 256") print "KERNEL_ALIGN"; else print; if ($$0 ~ /^k_[a-z0-9_]*:$$/) print "    L2_ENTRY" }' > $@
+$(BUILD)/kernels.o: kernels_batch_wide.inc gdn_decay.inc wide_q6.inc
 $(BUILD)/kernels.o: kernels.asm stream_sum.inc ple_sigmoid.inc ple_rows.inc resident_top2.inc $(BUILD)/sass.flags $(BUILD)/kq_imma.inc $(BUILD)/swiglu_q8.inc $(BUILD)/decode_quant.inc kernels_dp4a.asm $(BUILD)/q8_imma.inc kernels_decode.asm q4_down_setup.inc q4_down_pair.inc down_window.inc kernels_mtp_pair.asm conv4_output.inc kernels_prefill.asm kernels_attention.asm kernels_qwen4.asm kernels_delta_wy.asm kernels_sm120_prefill.asm kernels_sm120_decode.asm sass_qwen35_ext.inc p20_flags.inc $(BASE)/sass_sm86.inc | $(BUILD)
 	$(ASM) -o $@ $<
 $(BUILD)/nvrm.o: $(BASE)/nvrm.asm $(BUILD)/sass.flags $(BASE)/nvrm_consts.inc $(BASE)/qmd_v5_table.inc | $(BUILD)
@@ -98,6 +99,59 @@ $(BUILD)/slot-prompt: tests/slot_prompt.asm $(BUILD)/qwen35
 	$(ASM) -o $@.o $<
 	ld -static -nostdlib -z noexecstack -e check_slot_prompt -o $@ $@.o $(filter-out $(BUILD)/main.o,$(OBJS)) $(BUILD)/scheduler.o
 
+.PHONY: test-kv-blocks
+test-kv-blocks: test-slots
+	$(MAKE) BUILD=$(BUILD)/demand SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DPAGED_KV -DSERVE_REPLAY" all
+	nasm -Werror -f elf64 -o $(BUILD)/kv-blocks.o tests/test_kv_blocks.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/kv-blocks $(BUILD)/kv-blocks.o
+	$(BUILD)/kv-blocks
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-oom.o tests/slot_oom.asm
+	ld -static -nostdlib -z noexecstack -e oom_start -o $(BUILD)/slot-oom $(BUILD)/slot-oom.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_oom.py $(BUILD)/slot-oom
+
+.PHONY: test-slot-radix
+test-decode-checks: test-slot-radix
+test-slot-radix: test-slots
+	@if $(ASM) -DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX -DQ4_SLOT_ASYNC -o $(BUILD)/radix-async.o main.asm 2>$(BUILD)/radix-async.err; then \
+	    echo "unexpectedly accepted Q4_RADIX with Q4_SLOT_ASYNC"; exit 1; \
+	fi
+	grep -q 'Q4_RADIX requires synchronous decode; omit Q4_SLOT_ASYNC' $(BUILD)/radix-async.err
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/cold.o tests/slot_radix.asm
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -o $(BUILD)/warm.o tests/slot_radix.asm
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DNO_SNAPSHOT -o $(BUILD)/none.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/cold $(BUILD)/cold.o $(SLOT_OBJS)
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/warm $(BUILD)/warm.o $(SLOT_OBJS)
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/none $(BUILD)/none.o $(SLOT_OBJS)
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DFULL_CHUNK -DQ4_POOL_BLOCKS=3 -o $(BUILD)/tight.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/tight $(BUILD)/tight.o $(SLOT_OBJS)
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DFULL_CHUNK -DQ4_POOL_BLOCKS=9 -o $(BUILD)/indexed.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/indexed $(BUILD)/indexed.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_radix.py $(BUILD)/cold $(BUILD)/warm $(BUILD)/none $(BUILD)/tight $(BUILD)/indexed
+	$(MAKE) BUILD=$(BUILD)/credit-engine SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX -DQ4_RADIX_CREDIT" $(BUILD)/credit-engine/main.o
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DQ4_RADIX_CREDIT -DFULL_CHUNK -DQ4_POOL_BLOCKS=3 -o $(BUILD)/credit-tight.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/credit-tight $(BUILD)/credit-tight.o $(SLOT_OBJS)
+	nasm -Werror -f elf64 -I../../../runtime/http-server/ -DQ4_RADIX -DQ4_RADIX_CREDIT -DFULL_CHUNK -DQ4_POOL_BLOCKS=9 -o $(BUILD)/credit-indexed.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/credit-indexed $(BUILD)/credit-indexed.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_radix.py credit $(BUILD)/cold $(BUILD)/credit-tight $(BUILD)/credit-indexed
+	$(MAKE) BUILD=$(BUILD)/hot-engine SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX -DQ4_RADIX_HOT" $(BUILD)/hot-engine/main.o
+	nasm -Werror -f elf64 -DQ4_RADIX -DQ4_RADIX_HOT -I../../../runtime/http-server/ -o $(BUILD)/hot.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/hot $(BUILD)/hot.o $(SLOT_OBJS)
+	python3 -B tests/test_radix_hot.py $(BUILD)/warm $(BUILD)/hot
+	$(MAKE) BUILD=$(BUILD)/async-radix-engine SASS_DEFINES="-DQ4_MIXED -DQ4_BLOCKS -DQ4_RADIX_ASYNC" $(BUILD)/async-radix-engine/main.o
+	nasm -Werror -f elf64 -DQ4_RADIX -DQ4_SLOT_ASYNC -I../../../runtime/http-server/ -o $(BUILD)/async-radix.o tests/slot_radix.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/async-radix $(BUILD)/async-radix.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_radix.py async $(BUILD)/cold $(BUILD)/async-radix
+
+.PHONY: test-slot-sampling
+test-decode-checks: test-slot-sampling
+test-slot-sampling:
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) BUILD=$(BUILD)/sampling SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_SAMPLE -DSERVE_REPLAY" $(BUILD)/sampling/qwen35 $(BUILD)/sampling/slot-sampler
+	python3 -B tests/test_slot_sampling.py $(BUILD)/sampling/slot-sampler $(BUILD)/sampling/qwen35
+
+$(BUILD)/slot-sampler: tests/slot_http.asm host_slots.inc host_sampling.asm $(BUILD)/scheduler.o $(BUILD)/syscalls.o $(BUILD)/math.o
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack -o $@ $@.o $(filter %.o,$^)
+
 .PHONY: test-slot-replay
 test-slot-replay: test-slots
 	nasm -Werror -f elf64 -DTRACE_TURNS -I../../../runtime/http-server/ -o $(BUILD)/slot-base.o tests/slot_http.asm
@@ -117,11 +171,28 @@ test-slots: $(BUILD)/syscalls.o | $(BUILD)
 	nasm -Werror -f elf64 -DQ4_BUDGET -DTRACE_CHUNKS -I../../../runtime/http-server/ -o $(BUILD)/slot-budget.o tests/slot_http.asm
 	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-budget $(BUILD)/slot-budget.o $(SLOT_OBJS)
 	python3 -B tests/test_slot_budget.py $(BUILD)/slot-budget
+	nasm -Werror -f elf64 -DQ4_ADAPTIVE -DTRACE_CHUNKS -I../../../runtime/http-server/ -o $(BUILD)/slot-adaptive.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-adaptive $(BUILD)/slot-adaptive.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_adaptive.py $(BUILD)/slot-adaptive
 ifneq (,$(wildcard kv_cover.inc))
 	nasm -Werror -f elf64 -I../../../runtime/http-server/ -o $(BUILD)/slot-kv.o tests/test_slot_kv.asm
 	ld -static -nostdlib -z noexecstack -e check_slot_kv -o $(BUILD)/slot-kv $(BUILD)/slot-kv.o $(SLOT_OBJS)
 	$(BUILD)/slot-kv
 endif
+
+.PHONY: test-slot-async
+test-decode-checks: test-slot-async
+test-slot-async: test-slots
+	nasm -Werror -f elf64 -DQ4_SLOT_ASYNC -I../../../runtime/http-server/ -o $(BUILD)/slot-async.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/slot-async $(BUILD)/slot-async.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_async.py $(BUILD)/slot-async
+	python3 -B tests/test_multi_slots.py $(BUILD)/slot-async
+	$(MAKE) BUILD=$(BUILD)/async SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC" $(BUILD)/async/main.o
+	$(MAKE) BUILD=$(BUILD)/first-engine SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_SLOT_ASYNC -DQ4_DECODE_FIRST" $(BUILD)/first-engine/main.o
+	nasm -Werror -f elf64 -DQ4_SLOT_ASYNC -DQ4_DECODE_FIRST -I../../../runtime/http-server/ -o $(BUILD)/first.o tests/slot_http.asm
+	ld -static -nostdlib -z noexecstack -o $(BUILD)/first $(BUILD)/first.o $(SLOT_OBJS)
+	python3 -B tests/test_slot_decode_first.py $(BUILD)/slot-async $(BUILD)/first
+
 verify: $(BUILD)/qwen35
 	objcopy -O binary -j .rodata $(BUILD)/kernels.o $(BUILD)/sm86.bin
 	$(DISASM) -b SM86 $(BUILD)/sm86.bin >$(BUILD)/sm86.dis
@@ -140,8 +211,15 @@ test-q4-down-pair:
 	$(MAKE) BUILD=$(BUILD)/q4-down-pair SASS_DEFINES=-DQ4_DOWN_PAIR all
 	python3 -B tests/test_q4_down_pair.py $(BUILD)/q4-down-pair
 
-.PHONY: test-emu
-test-emu: test-gpu-sample
+.PHONY: test-emu test-emu-core
+ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
+# The page-table cases build only in flat/ and blocks/.
+test-emu:
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-emu-core test-block-attention
+else
+test-emu: test-emu-core
+endif
+test-emu-core: test-gpu-sample
 	$(MAKE) -C ../dense build/kernels_sm86.o
 	python3 -B -m unittest -v tests/test_sass_emu.py
 ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
@@ -149,13 +227,10 @@ ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
 	python3 -B tests/test_stream_k_tail.py $(BUILD)/kernels.o
 	python3 -B tests/check_warp_router.py $(BUILD)/kernels.o
 	# Each check builds its own variant in a separate directory.
-	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows
+	$(MAKE) $(if $(filter -j%,$(MAKEFLAGS)),,-j2) test-ple-rows test-batch-head test-q4-down-pair test-down-windows test-iq4-walk test-iq4-x4
 endif
 
 $(BUILD)/kernels.o: iq4_walk.inc
-ifeq ($(findstring -DSASS_SM120,$(SASS_DEFINES)),)
-test-emu: test-iq4-walk
-endif
 .PHONY: test-iq4-walk
 test-iq4-walk: test_dir = $(BUILD)/iq4-walk
 test-iq4-walk:
@@ -174,6 +249,20 @@ test-window-pair:
 	python3 -B tests/test_down_windows.py $(joint_dir)/kernels.o
 	python3 -B tests/test_q4_down_pair.py $(joint_dir)
 
+.PHONY: test-iq4-x4
+test-iq4-x4: test_dir = $(BUILD)/iq4-x4
+test-iq4-x4:
+	$(MAKE) BUILD=$(test_dir) SASS_DEFINES="-DQ4_MOE_WALK -DQ4_MOE_X4" $(test_dir)/qwen35
+	python3 -B tests/test_iq4_walk.py $(test_dir)/kernels.o --x4
+
+.PHONY: test-block-attention
+test-block-attention:
+	$(MAKE) BUILD=$(BUILD)/flat SASS_DEFINES="" $(BUILD)/flat/kernels.o
+	$(MAKE) BUILD=$(BUILD)/blocks SASS_DEFINES="-DQ4_BLOCKS" $(BUILD)/blocks/kernels.o
+	python3 -B tests/test_blocks.py $(BUILD)/flat $(BUILD)/blocks
+	$(MAKE) BUILD=$(BUILD)/wide-paged SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE -DQ4_BLOCKS -DQ4_RADIX" $(BUILD)/wide-paged/kernels.o
+	python3 -B tests/test_blocks.py $(BUILD)/flat $(BUILD)/wide-paged
+
 .PHONY: test-gguf-ple
 test-gguf-ple: tests/test_gguf_ple.asm gguf_qwen35.asm | $(BUILD)
 	$(ASM) -o $(BUILD)/gguf-ple.o $<
@@ -190,8 +279,9 @@ test-kv-cover: tests/test_kv_cover.asm kv_cover.inc | $(BUILD)
 	$(ASM) -o $(BUILD)/kv-cover.o $<
 	ld -z noexecstack $(BUILD)/kv-cover.o -o $(BUILD)/kv-cover
 	$(BUILD)/kv-cover
+	$(MAKE) BUILD=$(BUILD)/paged-mtp-engine SASS_DEFINES="-DPAGED_KV -DPAGED_MTP" $(BUILD)/paged-mtp-engine/main.o
 
-test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt
+test-decode-checks: test-kv-cover test-slot-replay test-slot-prompt test-kv-blocks
 	python3 -m py_compile tests/check_d*_decode.py
 
 .PHONY: test-prefill-ref
@@ -261,3 +351,16 @@ test-gpu-sample: $(BUILD)/math.o
 	nasm $(ASMFLAGS) -DGPU_SAMPLE -Werror -f elf64 -I./ -o $(sample_dir)/fallback.o tests/test_sample_fallback.asm
 	ld -z noexecstack -o $(sample_dir)/fallback $(sample_dir)/fallback.o $(BUILD)/math.o
 	$(sample_dir)/fallback
+
+$(BUILD)/slot-wide: tests/slot_wide.asm tests/wide_park_fixture.inc $(BUILD)/qwen35
+	$(ASM) -o $@.o $<
+	ld -static -nostdlib -z noexecstack -e check_slot_wide -o $@ $@.o \
+	    --wrap=gpu_alloc --wrap=gpu_submit_compute --wrap=gpu_wait_u64 \
+	    $(if $(filter -DQ4_BATCH_WIDE,$(SASS_DEFINES)),--wrap=sb_plan) \
+	    $(filter-out $(BUILD)/main.o,$(OBJS)) $(BUILD)/scheduler.o
+
+test-decode-checks: test-wide-plan
+.PHONY: test-wide-plan
+test-wide-plan:
+	$(MAKE) BUILD=$(BUILD)/wide SASS_DEFINES="-DQ4_MIXED -DQ4_HTTP -DQ4_BATCH_WIDE" $(BUILD)/wide/slot-wide
+	python3 -B tests/test_slot_wide.py $(BUILD)/wide/slot-wide

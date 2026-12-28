@@ -36,6 +36,10 @@ struc Client
  .chunk_state: resd 1
  .expect: resd 1
  .keep: resd 1
+%ifdef Q4_HTTP
+ .budget: resd 1
+ .bypasses: resd 1
+%endif
  .pad2: resd 1
  .length_field: resq 1
  .chunk_field: resq 1
@@ -66,12 +70,14 @@ endstruc
 section .rodata
 %ifdef Q4_HTTP
 %define Q4_MAX_SLOTS 16
+opt_flow_control: db '--q4-flow-control',0
+opt_overtakes: db '--q4-max-overtakes',0
 opt_q4_slots: db '--q4-slots',0
 q4_slots_opt: db '--slots',0
 q4_stream_opt: db '--slot-stream',0
 q4_option: db '--slot-http',0
 q4_no_think: db '--no-think',0
-usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--engine-arg ARG]... [--port 0..65535]',10
+usage: db 'Usage: q4-server --engine PATH --model ID [--q4-slots 2|4|8|16] [--q4-flow-control] [--q4-max-overtakes 1..47] [--engine-arg ARG]... [--port 0..65535]',10
 %else
 usage: db 'Usage: asm-llm-server (--mock | --engine PATH) [--model ID] [--template chatml|llama3|qwen3] [--host IPv4] [--port 0..65535]',10
 %endif
@@ -148,23 +154,24 @@ _start:
 .args:
     test r12, r12
     jz .parsed
-    mov rdi, [r13]
-    mov esi, opt_mock
-    call streq
-    jz .mock
-    cmp r12, 2
-    jb bad_cli
-    mov rbp, [r13+8]
 %macro option 2
     mov rdi, [r13]
     mov esi, %1
     call streq
     jz %2
 %endmacro
+    option opt_mock,.mock
+%ifdef Q4_HTTP
+    option opt_flow_control,.flow_control
+%endif
+    cmp r12, 2
+    jb bad_cli
+    mov rbp, [r13+8]
     option opt_engine,.engine
     option opt_engine_arg,.engine_arg
 %ifdef Q4_HTTP
     option opt_q4_slots,.q4_slots
+    option opt_overtakes,.overtakes
 %endif
     option opt_model,.model
     option opt_template,.template
@@ -172,8 +179,16 @@ _start:
     option opt_port,.port
     option opt_queue_timeout,.queue_timeout
     jmp bad_cli
+%ifdef Q4_HTTP
+.flow_control:
+    cmp dword [q4_flow_control], 0
+    jne bad_cli
+    mov dword [q4_flow_control], 1
+    jmp .flag
+%endif
 .mock:
     mov dword [is_mock], 1
+.flag:
     add r13, 8
     dec r12
     jmp .args
@@ -181,6 +196,19 @@ _start:
     mov [engine_path], rbp
     jmp .pair
 %ifdef Q4_HTTP
+.overtakes:
+    cmp dword [q4_max_overtakes], 0
+    jne bad_cli
+    mov rdi, rbp
+    call strlen
+    mov rsi, rax
+    call unsigned
+    test rax, rax
+    jz bad_cli
+    cmp rax, CLIENTS
+    jae bad_cli
+    mov [q4_max_overtakes], eax
+    jmp .pair
 .q4_slots:
     cmp qword [q4_count_arg], 0
     jne bad_cli
@@ -764,7 +792,7 @@ flush_client:
     mov dword [rbx+Client.state], INFERRING
     call rearm
 %ifdef Q4_HTTP
-    jmp fatal
+    ret
 %else
     jmp ask_token
 %endif

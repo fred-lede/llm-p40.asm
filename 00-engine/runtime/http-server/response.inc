@@ -139,10 +139,12 @@ get_response:
     metric 'client_aborts_total',aborted
 %ifdef Q4_HTTP
     metric 'q4_live_mask',q4_live
+    metric 'q4_parked_mask',q4_parked
     metric 'q4_peak_live',q4_peak_live
     metric 'q4_paired_steps_total',q4_paired
     metric 'q4_cancels_total',q4_cancels
     metric 'q4_ready',q4_ready
+    metric 'q4_overtakes_total',q4_overtakes
 %endif
     jmp small_response
 
@@ -233,7 +235,7 @@ http_error:
 .request:
     cmp ebp, 400
     jne .standard
-    put '{"error":{"message":"Invalid or unsupported request. Use /v1/completions with a nonempty prompt, temperature 0 and no streaming.","type":"invalid_request_error","code":400}}'
+    put '{"error":{"message":"Invalid or unsupported request. Use /v1/completions with a nonempty prompt, temperature 0.","type":"invalid_request_error","code":400}}'
     jmp small_response
 .standard:
 %endif
@@ -310,13 +312,7 @@ start_response:
     cmp dword [streaming], 0
     je ask_token
     mov edi, wire
-    put 'HTTP/1.1 200 OK',13,10,'Content-Type: text/event-stream',13,10,'Cache-Control: no-cache',13,10
-    call connection_header
-    cmp dword [rbx+Client.keep], 0
-    je .header_end
-    put 'Transfer-Encoding: chunked',13,10
-.header_end:
-    put 13,10
+    call sse_headers
     call open_chunk
     cmp dword [chat], 0
     je stream_next
@@ -329,6 +325,17 @@ stream_next:
     mov esi, wire
     mov eax, SEND_NEXT
     jmp queue_bytes
+%endif
+
+sse_headers:
+    put 'HTTP/1.1 200 OK',13,10,'Content-Type: text/event-stream',13,10,'Cache-Control: no-cache',13,10
+    call connection_header
+    cmp dword [rbx+Client.keep], 0
+    je .header_end
+    put 'Transfer-Encoding: chunked',13,10
+.header_end:
+    put 13,10
+    ret
 
 ; Chunk framing is orthogonal to the SSE event boundaries. Reservations are
 ; private to the active client and remain valid across partial socket writes.
@@ -378,9 +385,7 @@ close_event:
     put '}',10,10
     ret
 
-; Scan the newly available region plus any withheld partial stop/UTF-8.
-; Keep the earliest matching stop. A partial stop is withheld until it can
-; either be completed or disproved by the following token.
+%ifndef Q4_HTTP
 token_received:
     inc qword [completion_tokens]
     inc qword [generated]
@@ -391,6 +396,30 @@ token_received:
     add r14, rcx
     rep movsb
     mov [raw_len], r14
+    call scan_stops
+    jc finish_stop
+    mov eax, [completion_tokens]
+    cmp eax, [max_tokens]
+    jae finish_length
+    cmp dword [streaming], 0
+    jne .stream
+    mov rax, [safe_end]
+    mov [emitted], rax
+    jmp ask_token
+.stream:
+    mov edi, wire
+    call open_chunk
+    mov r15, rdi
+    call content_event
+    cmp rdi, r15
+    je ask_token
+    jmp stream_next
+%endif
+
+; CF marks a complete match. Withhold partial matches until another
+; piece disproves them or generation ends.
+scan_stops:
+    mov r14, [raw_len]
     mov [safe_end], r14
     mov r12, [emitted]
     cmp qword [stop_count], 0
@@ -403,7 +432,12 @@ token_received:
     mov rax, [stops+r13*8]
     mov rcx, [rax+J_LEN]
     mov rsi, [rax+J_DATA]
+%ifdef Q4_HTTP
+    mov rdi, [r15+Q4Slot.raw]
+    add rdi, r12
+%else
     lea rdi, [raw+r12]
+%endif
     mov rdx, r14
     sub rdx, r12
     cmp rcx, rdx
@@ -423,24 +457,11 @@ token_received:
     jmp .offset
 .matched:
     mov [raw_len], r12
-    jmp finish_stop
+    stc
+    ret
 .tested:
-    mov eax, [completion_tokens]
-    cmp eax, [max_tokens]
-    jae finish_length
-    cmp dword [streaming], 0
-    jne .stream
-    mov rax, [safe_end]
-    mov [emitted], rax
-    jmp ask_token
-.stream:
-    mov edi, wire
-    call open_chunk
-    mov r15, rdi
-    call content_event
-    cmp rdi, r15
-    je ask_token
-    jmp stream_next
+    clc
+    ret
 
 ; Append a data frame only if at least one complete scalar can be emitted.
 content_event:
@@ -457,13 +478,21 @@ content_event:
 .text:
     put '{"index":0,"logprobs":null,"text":"'
 .bytes:
-    mov rsi, [emitted]
-    add rsi, raw
-    mov rdx, [safe_end]
-    add rdx, raw
+%ifdef Q4_HTTP
+    mov rsi, [r15+Q4Slot.raw]
+%else
+    mov esi, raw
+%endif
+    mov rdx, rsi
+    add rsi, [emitted]
+    add rdx, [safe_end]
     mov r10d, [finished]
     call escape_span
+%ifdef Q4_HTTP
+    sub rsi, [r15+Q4Slot.raw]
+%else
     sub rsi, raw
+%endif
     cmp rsi, [emitted]
     je .empty
     mov [emitted], rsi
@@ -482,6 +511,7 @@ content_event:
     mov rdi, rbp
     ret
 
+%ifndef Q4_HTTP
 finish_length:
     mov dword [finished], 2
     jmp finish_response
@@ -534,6 +564,14 @@ finish_response:
 .sse:
     call open_chunk
     call content_event
+    call finish_events
+.send:
+    mov esi, wire
+%endif
+    mov eax, SEND_FINAL
+    jmp queue_bytes
+
+finish_events:
     put 'data: '
     call envelope
     cmp dword [chat], 0
@@ -555,9 +593,4 @@ finish_response:
     put '}',10,10
 .done:
     put 'data: [DONE]',10,10
-    call last_chunk
-.send:
-    mov esi, wire
-%endif
-    mov eax, SEND_FINAL
-    jmp queue_bytes
+    jmp last_chunk

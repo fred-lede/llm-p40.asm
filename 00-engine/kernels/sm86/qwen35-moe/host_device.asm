@@ -1,3 +1,36 @@
+%ifdef Q4_WIDE_MOE
+%ifndef Q4_BATCH_WIDE
+    %fatal "Q4_WIDE_MOE requires Q4_BATCH_WIDE"
+%elifndef Q4_MOE_WALK
+    %fatal "Q4_WIDE_MOE requires Q4_MOE_WALK"
+%endif
+%endif
+%define NORMAL_QMDS 8192
+%ifdef Q4_BATCH_WIDE
+%ifdef GSQ_MMQ
+    %fatal "Q4_BATCH_WIDE does not support GSQ_MMQ"
+%endif
+%define ATTN_TABLE_BYTES (64*1024)
+%ifndef Q4_MIXED
+    %fatal "Q4_BATCH_WIDE requires Q4_MIXED"
+%endif
+%ifdef Q4_SLOT_ASYNC
+    %fatal "Q4_BATCH_WIDE requires synchronous submission; omit Q4_SLOT_ASYNC"
+%endif
+%ifdef SASS_SM120
+    %fatal "Q4_BATCH_WIDE requires SM86 or SM89"
+%endif
+%ifdef Q4_BATCH_HEAD
+    %fatal "Q4_BATCH_WIDE replaces Q4_BATCH_HEAD"
+%endif
+%include "slot_limit.inc"
+%define WIDE_FIXED_QMDS 2048
+%define WIDE_ROW_QMDS 512
+%define HOST_QMDS (WIDE_FIXED_QMDS+WIDE_ROW_QMDS*SLOT_MAX)
+%if HOST_QMDS < NORMAL_QMDS
+    %define HOST_QMDS NORMAL_QMDS
+%endif
+%else
 %ifdef Q4_BATCH_HEAD
 %ifndef Q4_MIXED
     %error Q4_BATCH_HEAD requires Q4_MIXED
@@ -6,6 +39,9 @@
     %error Q4_BATCH_HEAD requires SM86 or SM89
 %endif
 %endif
+%define HOST_QMDS NORMAL_QMDS
+%endif
+
 section .rodata
 %ifdef QWEN4_GSQ
 align 16
@@ -33,6 +69,7 @@ bad_seq_tail: db ' or lower.',10,0
 section .bss
 ctrl: resq 1
 qmd_pool: resq 1
+%define DECODE_QMDS 2048
 dec_pool: resq 1
 sequence: resq 1
 pending: resq 1
@@ -45,7 +82,7 @@ alignb 8
 dec_fwd_cnt: resq 1
 dec_tot_cnt: resq 1
 alignb 64
-qmd_host: resb 8192*1024
+qmd_host: resb HOST_QMDS*1024
 program: resq 1
 stage: resq 1
 weights: resq 1
@@ -80,22 +117,22 @@ device_init:
     mov esi,1|2|8
     call alloc_checked
     mov [ctrl],rax
-    mov edi,8<<20
+    mov edi,NORMAL_QMDS*1024
     mov esi,2|8|16                   ; BAR-mapped VRAM for dynamic/prefill QMDs
     call alloc_checked
     mov [qmd_pool],rax
 %ifdef SASS_SM120
     mov rdi,rax
-    mov esi,8<<20
+    mov esi,NORMAL_QMDS*1024
     call qmd5_shadow_alloc
 %endif
-    mov edi,2<<20
+    mov edi,DECODE_QMDS*1024
     mov esi,2|8|16                   ; BAR-mapped VRAM for persistent decode QMD graph
     call alloc_checked
     mov [dec_pool],rax
 %ifdef SASS_SM120
     mov rdi,rax
-    mov esi,2<<20
+    mov esi,DECODE_QMDS*1024
     call qmd5_shadow_alloc
 %endif
     mov edi,sass_end
@@ -405,9 +442,24 @@ launch:
 ; Caller fills args, grid_y, grid_z, k_block_x, k_regs, k_shmem, k_smem_cfg, k_prefetch.
 ; Targets [qmd_pool] unless building persistent decode graph ([build_target_pool]).
 launch_ex:
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .normal_pool
+    mov rax,[pending]
+    cmp rax,[wide_limit]
+    jb .capacity_ok
+    ; Count excess launches without writing them. Discard the entire
+    ; unsubmitted image and use the already staged private chains.
+    inc qword [pending]
+    ret
+.normal_pool:
+    cmp qword [pending],NORMAL_QMDS
+    jae bad_shape
+.capacity_ok:
+%endif
 %ifdef PROFILE_QMD
     mov rax,[pending]
-    cmp eax,8192
+    cmp eax,HOST_QMDS
     jae bad_shape
     mov edx,edi
     or edx,[profile_group]
@@ -419,7 +471,7 @@ launch_ex:
     mov rsi,[program]
     add rsi,rdi
     mov ebx,[pending]
-    cmp ebx,8192
+    cmp ebx,HOST_QMDS
     jae bad_shape
     shl ebx,10
     add rbx,qmd_host
@@ -569,6 +621,14 @@ flush_graph:
 bake_decode_pool:
     push rbx
     mov rax,[pending]
+%ifdef Q4_BATCH_WIDE
+    ; A slot's private pool is smaller than the wide host staging area.
+    ; Check before patching the last QMD or uploading to the slot.
+    test rax,rax
+    jz bad_shape
+    cmp rax,DECODE_QMDS
+    ja bad_shape
+%endif
     mov [dec_tot_cnt],rax
     mov rbx,[dec_tot_cnt]
     dec rbx
@@ -815,6 +875,11 @@ run_static_pool:
 ; Fast pushbuffer submit for persistent decode pool (INV_GLOBAL_DATA + INV_SKED)
 submit_decode_and_wait:
     push rbx
+%ifdef Q4_SLOT_ASYNC
+    call submit_decode
+    jmp decode_wait
+submit_decode:
+%endif
     mov rbx,rdi
 %ifdef SASS_SM120
     call qmd5_delta
@@ -840,7 +905,12 @@ submit_decode_and_wait:
     mov dword [rdi+28],NVC7C0_PCAS_PREFETCH_SCHEDULE
     sfence
     mov esi,8
+%ifdef Q4_SLOT_ASYNC
+    jmp gpu_submit_compute
+decode_wait:
+%else
     call gpu_submit_compute
+%endif
 %ifdef ABI_AHEAD
     cmp byte [abi_inflight],0
     je .sync
@@ -858,7 +928,7 @@ submit_decode_and_wait:
 %ifdef PROFILE_QMD
 section .bss
 profile_group: resd 1
-profile_ids: resd 8192
+profile_ids: resd HOST_QMDS
 profile_count: resq 1
 section .text
 ; REL0 format 4 writes a 32-bit payload and the 64-bit GPU end timestamp.

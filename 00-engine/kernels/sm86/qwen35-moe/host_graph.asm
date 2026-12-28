@@ -723,9 +723,14 @@ alloc_state:
 %else
 %ifdef PAGED_KV
     jne .ok
+%ifdef PAGED_MTP
+    ; The eager fit estimate counts every base plane as resident.
+    jmp fail_gpu
+%else
     cmp byte [mtp_ready],0
     je fail_gpu
     jmp fail_state
+%endif
 .ok:
 %else
     jz fail_state
@@ -1094,13 +1099,28 @@ graph_alloc:
     jmp graph_alloc_frequencies
 allocate_history:
 %endif
+%ifdef Q4_BLOCKS
+%ifdef SASS_SM120
+    %error Q4_BLOCKS requires SM86/89
+%endif
+%ifdef PAGED_KV
+    %error Choose one KV allocator
+%endif
+    call kv_setup
+%endif
     xor r12d,r12d
     lea r13,[layers]
     lea r14,[state_ptrs]
 .layer:
 %ifdef PAGED_KV
+%ifdef PAGED_MTP
+    ; The independent draft cursor can run ahead. Back its layer eagerly.
+    cmp r12,[nlayer]
+    jae .eager
+%else
     cmp byte [mtp_ready],0
     jne .eager
+%endif
     cmp qword [r13+QKV],0
     jne .eager
     mov rdi,[kv_bytes]
@@ -1114,6 +1134,19 @@ allocate_history:
     mov [r14+8],rax
     jmp .allocated
 .eager:
+%elifdef Q4_BLOCKS
+    cmp qword [r13+QKV],0
+    jne .recurrent
+    call kv_slot
+    mov rdx,[kv_table+rax*8]
+    mov rax,r12
+    shl rax,12
+    add rax,rdx
+    mov [r14],rax
+    add rax,2048
+    mov [r14+8],rax
+    jmp .allocated
+.recurrent:
 %endif
     mov rdi,[kv_bytes]
     mov r15,rdi
@@ -1128,6 +1161,8 @@ allocate_history:
     call alloc_state
     mov [r14+8],rax
 %ifdef PAGED_KV
+.allocated:
+%elifdef Q4_BLOCKS
 .allocated:
 %endif
     inc r12
@@ -1180,6 +1215,11 @@ graph_alloc_frequencies:
     jmp build_decode_graph
 
 clear_state:
+%ifdef Q4_BLOCKS
+    call kv_slot
+    mov edi,eax
+    call kv_release
+%endif
     mov qword [position],0
     mov rdi,[stage]
     xor eax,eax
@@ -3431,6 +3471,13 @@ gsq_qact:
 ;   R8  = scale_va (for bit1), R9D = prefer_4w (1 = use 4w when K>=1024 & Q8_0)
 ; Uses turbo 128-thread Zero-I2FP kernels for Q8_0, Q4_K, Q6_K, F32; fallback otherwise.
 emit_fast_gemv:
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .normal
+    cmp qword [batch],1
+    ja emit_body_projection
+.normal:
+%endif
 %ifdef GSQ_MMQ
 %ifndef SASS_SM120
     ; For 9..15 columns CUDA selects the same two groups of eight as
@@ -4095,6 +4142,11 @@ emit_fast_gemv:
 %endif
 
 .try_q8:
+%ifdef Q4_BATCH_WIDE
+    ; Raw HC/gate slices must keep solo arithmetic even at B=16.
+    cmp byte [body_baking],0
+    jne .try_q8_gemv
+%endif
 %ifdef GSQ_MMQ
     cmp byte [gsq_iq],0
     je .normal_q8
@@ -5717,6 +5769,9 @@ d7_gu_rank_ok:
 %endif
 %endif
 
+%ifdef Q4_BATCH_WIDE
+%include "host_batch_body.inc"
+%endif
 ; ============================================================================
 ; Emit the complete trunk forward pass QMDs for current [batch] and
 ; RDI = ids_va (state_va for persistent decode, token_ids_va for dynamic).
@@ -5736,6 +5791,12 @@ emit_forward_layers:
     jnz .broadcast
 %endif
     call emit_embed
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .one_embed
+    call body_embed_peer
+.one_embed:
+%endif
     cmp byte [is_qwen4],0
     je .emb_q35
     mov rax,[sx]
@@ -5787,7 +5848,14 @@ emit_one_layer:
     je .q35_attn_norm
     cmp r12,1
     jne .q4_no_ple
+%ifdef Q4_BATCH_WIDE
+    BODY_SPLIT ple
+.ple_slot:
+%endif
     call emit_ple_block
+%ifdef Q4_BATCH_WIDE
+    BODY_JOIN ple,.ple_slot
+%endif
 .q4_no_ple:
     mov rdi,[sR]
     mov rsi,[r13+HC_AN]
@@ -5900,6 +5968,10 @@ emit_one_layer:
     jmp .dn_conv
 
 .dn_sep_proj:
+%ifdef Q4_BATCH_WIDE
+    call wide_gdn_input
+    jc .dn_after_z
+%endif
 %ifdef SASS_SM120
 %ifndef NO_P21_IMMA_MULTI
     ; P21: attn_qkv | attn_gate (| the stacked alpha | beta into sab) as one launch.
@@ -5991,9 +6063,16 @@ emit_one_layer:
     call ab_multi_mv                ; one token: alpha | beta in one multi-projection GEMV
     test eax,eax
     jnz .dn_conv
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    jne .dn_ab_raw
+%endif
     call ab_pack_gemm               ; a prompt: alpha | beta as one pack GEMM
     test eax,eax
     jnz .dn_conv
+%ifdef Q4_BATCH_WIDE
+.dn_ab_raw:
+%endif
 %endif
     mov rdi,[r13+ALPHA]
     mov rsi,[sx_norm]
@@ -6011,6 +6090,13 @@ emit_one_layer:
     call emit_fast_gemv
 
 .dn_conv:
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .dn_private
+    mov qword [batch],1               ; one temporal step per independent state
+    jmp .dn_conv_normal
+.dn_private:
+%endif
     cmp byte [mtp_verify_snap],0
     je .dn_conv_normal
 %ifdef GSQ_MMQ
@@ -6091,6 +6177,16 @@ emit_one_layer:
     mov dword [grid_z],1
     mov rsi,[convwidth]
     shr rsi,7
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .dn_serial_conv
+    xor edi,edi
+    call wide_gdn_table
+    mov [args+0x10],rax
+    OP_EX k_conv4_l2_wide,rsi,128,48,1024
+    jmp .dn_delta_fast
+.dn_serial_conv:
+%endif
     OP_EX k_conv4_l2_fused,rsi,128,48,1024
 %ifdef SASS_SM120
 .dn_conv_done:
@@ -6412,6 +6508,18 @@ emit_one_layer:
 .dn_delta_loop:
 %endif
 %endif
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .dn_serial_delta
+    mov edi,8
+    call wide_gdn_table
+    mov [args+0x38],rax
+    OP_EX k_delta128_wide,rsi,128,48,1024
+    mov eax,[wide_live]
+    mov [batch],rax                   ; sigmoid gate already accepts dense rows
+    jmp .dn_after_delta
+.dn_serial_delta:
+%endif
     OP_EX k_delta128_fast,rsi,128,48,1024
 
 .dn_after_delta:
@@ -6590,6 +6698,10 @@ emit_one_layer:
     jmp .fa_qk_rope
 
 .fa_sep_proj:
+%ifdef Q4_BATCH_WIDE
+    call wide_attn_input
+    jc .fa_qk_rope
+%endif
 %ifdef SASS_SM120
 %ifndef NO_P21_IMMA_MULTI
     ; P21: q | k | v as one launch.
@@ -6686,20 +6798,27 @@ emit_one_layer:
     ; Both QK kernels read the step and batch, regardless of weight format.
     ARG32_AT 0x68,[rope_freq+4]
     ARG32_AT 0x6c,[batch]
-%ifdef GSQ_MMQ
     ; c0[0x1cc] selects only the RMS reduction (8 warps vs 2).
     ; Keep the full Y grid, but normalize each row as in B=1 decode.
     cmp byte [mtp_verify_snap],0
     je .qk_order_ok
     mov dword [args+0x6c],1
 .qk_order_ok:
-%endif
     mov eax,[batch]
     mov [grid_y],eax
     mov dword [grid_z],1
     mov rsi,[nkv]
     add rsi,rsi
     add rsi,[nhead]
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .fa_serial_qk
+    mov dword [args+0x6c],1          ; independent decode rows use the B=1 RMS order
+    call wide_attn_plan
+    OP_EX k_qk_rope_wide,rsi,128,50,1024
+    jmp .fa_native
+.fa_serial_qk:
+%endif
     mov edi,k_qk_norm_rope_kv
     mov eax,k_qk_norm_rope_kv_half
     cmp byte [kv_half],0
@@ -6742,6 +6861,9 @@ emit_one_layer:
 %endif
 
     ; 4-Warp FlashDecoding (decode) OR 4-Query Shared-KV Prefill (batch >= 16, hdim == 256)
+%ifdef Q4_BATCH_WIDE
+.fa_native:
+%endif
     ARG64_AT 0x00,[sq]
     ARG64_AT 0x08,[r14]             ; k_cache
     ARG64_AT 0x10,[r14+8]           ; v_cache
@@ -6756,6 +6878,13 @@ emit_one_layer:
     movss xmm1,[one]
     divss xmm1,xmm0
     movss [args+0x3c],xmm1
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .fa_serial_attention
+    call wide_attn_emit
+    jmp .fa_wo
+.fa_serial_attention:
+%endif
     cmp qword [hdim],256
     jne .fa_attn_dec
 %ifndef SASS_SM120
@@ -6939,6 +7068,7 @@ emit_one_layer:
 
 .fa_attn_dec:
 %ifndef SASS_SM120
+%ifndef Q4_BLOCKS
 %ifndef GSQ_MMQ
     cmp byte [q4_step_sparse],0
     je .fa_not_gqa8
@@ -6984,9 +7114,18 @@ emit_one_layer:
     jmp .fa_wo
 .fa_not_gqa8:
 %endif
+%endif
     cmp qword [batch],4
     ja .fa_vector
 %ifndef SASS_SM120
+%ifdef Q4_BATCH_WIDE
+    cmp byte [body_baking],0
+    je .fa_position
+    mov eax,[slot_current]
+    cmp byte [body_stripes+rax],1
+    jmp .fa_check_stripes
+.fa_position:
+%endif
     ; Qwen4 verify and decode must switch reductions on the same token.
     cmp byte [is_qwen4],0
     je .fa_stripe_threshold
@@ -7258,6 +7397,22 @@ emit_one_layer:
     call emit_rmsnorm
 %endif
 .ffn_norm_done:
+%ifdef Q4_BATCH_WIDE
+%ifdef Q4_WIDE_MOE
+    cmp byte [body_baking],0
+    je .ffn_scalar
+    call body_moe_supported
+    test eax,eax
+    jz .ffn_scalar
+    mov byte [body_group],1
+%ifdef Q4_BATCH_TRACE
+    mov byte [wide_msg.moe],'1'
+%endif
+    jmp .moe_router
+.ffn_scalar:
+%endif
+    BODY_SPLIT ffn
+%endif
 
     cmp qword [experts],0
     jne .moe
@@ -7368,6 +7523,9 @@ emit_one_layer:
 %endif
     cmp qword [batch],16
     jae .moe_sep_router
+%ifdef Q4_WIDE_MOE
+.moe_router:
+%endif
     mov rax,[r13+ROUTER]
     mov rbx,[r13+SROUTER]
     cmp dword [rax+tensor.type],0
@@ -7405,6 +7563,10 @@ emit_one_layer:
 %ifdef GSQ_MMQ
     cmp byte [gsq_wide],0
     jne .router_single              ; short GSQ rows use the decode reduction
+%endif
+%ifdef Q4_WIDE_MOE
+    cmp byte [body_group],0
+    jne .router_single
 %endif
     cmp byte [mtp_verify_snap],0
     je .router_gemv
@@ -7734,6 +7896,10 @@ emit_one_layer:
     ; Conditions: batch >= 16, experts <= 256, topk in [1..32],
     ;             EG & EU are Q4_K (12) or IQ4_XS (23), ED is Q5_K (13) or Q4_K (12),
     ;             ffwidth % 256 == 0, dim % 256 == 0.
+%ifdef Q4_WIDE_MOE
+    cmp byte [body_group],0
+    jne .iq4_ready
+%endif
     cmp qword [batch],16
     jb .moe_decode_gu
     cmp qword [experts],256
@@ -8187,6 +8353,9 @@ emit_one_layer:
     IQ4_SHAPE rbx
 %unmacro IQ4_SHAPE 1
 
+%ifdef Q4_WIDE_MOE
+.iq4_ready:
+%endif
     extern k_q4_moe_group, k_q4_moe_iq4xs_walk
     mov rbx,[batch]
     imul ebx,[topk]
@@ -8197,13 +8366,34 @@ emit_one_layer:
     mov [args+0x10],ebx
     mov esi,ebx
     shr esi,2
+%ifdef Q4_MOE_X4
+    ; One extra CTA per 512 floats, rounded up to a whole grid row.
+    ; The prefill scatter buffer is idle until the walk completes.
+    mov [args+0x14],esi
+    mov rax,[batch]
+    imul rax,[dim]
+    shr rax,2
+    mov [args+0x18],eax
+    dec rax
+    shr rax,7
+    xor edx,edx
+    div esi
+    add eax,2
+    mov [grid_y],eax
+    ARG64_AT 0x20,[sx_norm]
+    ARG64_AT 0x28,[s_moe_out]
+%endif
     OP_EX k_q4_moe_group,rsi,128,32,1024
     ARG64_AT 0x00,[s_exp_cnt]
     mov [args+0x08],ebx
     ARG32_AT 0x0c,[ffwidth]
     WEIGHT_VA 0x10,[r13+EG]
     WEIGHT_VA 0x18,[r13+EU]
+%ifdef Q4_MOE_X4
+    ARG64_AT 0x20,[s_moe_out]
+%else
     ARG64_AT 0x20,[sx_norm]
+%endif
     ARG64_AT 0x28,[sup]
     shr ebx,2
     mov [grid_y],ebx
@@ -8727,6 +8917,14 @@ emit_one_layer:
     call emit_vec_add
 
 .moe_shared:
+%ifdef Q4_WIDE_MOE
+    cmp byte [body_group],0
+    je .shared_start
+    BODY_SPLIT shared
+.moe_one_shared:
+    mov qword [decode_q_input],0
+.shared_start:
+%endif
 %ifdef PROFILE_QMD
     mov dword [profile_group],0x80000000
 %endif
@@ -8976,6 +9174,20 @@ emit_one_layer:
     pop qword [sR]
     pop qword [batch]
 %endif
+%ifdef Q4_BATCH_WIDE
+%ifdef Q4_WIDE_MOE
+    cmp byte [body_group],0
+    je .one_ffn
+    BODY_JOIN shared,.moe_one_shared
+    mov byte [body_group],0
+    jmp .wide_ffn_done
+.one_ffn:
+%endif
+    BODY_JOIN ffn,.moe
+%ifdef Q4_WIDE_MOE
+.wide_ffn_done:
+%endif
+%endif
 %ifdef PROFILE_QMD
     mov dword [profile_group],0
 %endif
@@ -9133,6 +9345,25 @@ emit_argmax_from:
 
 ; Build a reusable single-submit graph for the current attention geometry.
 build_decode_graph:
+%ifdef Q4_BATCH_WIDE
+    ; Match each slot's baked attention path, including after a reset.
+    mov eax,[slot_current]
+    cmp qword [position],DECODE_LONG_POSITION
+    setae byte [body_stripes+rax]
+    cmp byte [body_enabled],0
+    je .solo
+    ; A private graph update only affects plans referencing this
+    ; slot. EAX is its ID, not the row number in the packed graph.
+    call wide_park_invalidate
+    cmp qword [batch_head_tail],0
+    je .solo
+    mov edi,wide_bound
+    mov ecx,[wide_live]
+    repne scasd
+    jne .solo
+    mov qword [batch_head_tail],0
+.solo:
+%endif
     cmp qword [position],DECODE_LONG_POSITION
     setae byte [dec_long]
 %ifndef SASS_SM120
@@ -9193,6 +9424,11 @@ decode_step_and_head:
     push rax
     mov rdi,rcx
     call kv_cover
+    pop rax
+%elifdef Q4_BLOCKS
+    push rax
+    mov rdi,rcx
+    call kv_blocks_cover
     pop rax
 %endif
     mov rdx,[state_va]
@@ -9285,6 +9521,13 @@ forward:
     push rdx
     mov rdi,rax
     call kv_cover
+    pop rdx
+    pop rsi
+%elifdef Q4_BLOCKS
+    push rsi
+    push rdx
+    mov rdi,rax
+    call kv_blocks_cover
     pop rdx
     pop rsi
 %endif
@@ -9677,4 +9920,6 @@ kv_span: resq 1
 kv_backed: resq 1
 section .text
 %include "kv_cover.inc"
+%elifdef Q4_BLOCKS
+%include "kv_blocks.inc"
 %endif
