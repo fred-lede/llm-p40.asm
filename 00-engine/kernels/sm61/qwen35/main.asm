@@ -58,6 +58,7 @@ dump_opt: db '--dump-logits',0
 bench_opt: db '--bench',0
 ids_opt: db '--tokens',0
 stats_opt: db '--stats',0
+serve_abi_opt: db '--serve-abi',0
 tensor_msg: db 'tensor count = ',0
 places_msg: db 'experts per layer in video memory = ',0
 picks_msg: db ', picks = ',0
@@ -81,6 +82,7 @@ first_id: resd 1
 device: resd 1
 inspect: resb 1
 token_mode: resb 1
+serve_abi_mode: resb 1
 show_stats: resb 1
 alignb 8
 mtp_draft_acc: resq 1                   ; host_chat.asm prints them when mtp_ready is set
@@ -134,6 +136,7 @@ _start:
     OPTION detok_opt,.detokenize
     OPTION ids_opt,.ids
     OPTION stats_opt,.stats
+    OPTION serve_abi_opt,.serve_abi
     OPTION bench_opt,.bench
     OPTION dump_opt,.dump
     OPTION input_ids_opt,.input_ids
@@ -179,6 +182,9 @@ _start:
     jmp .options
 .stats:
     mov byte [show_stats],1
+    jmp .options
+.serve_abi:
+    mov byte [serve_abi_mode],1
     jmp .options
 .prompt:
     call next_option
@@ -296,6 +302,8 @@ _start:
     je dump_logits
     cmp byte [bench_mode],1
     je benchmark
+    cmp byte [serve_abi_mode],1
+    je serve_abi_loop
     cmp byte [chat_mode],1
     je chat_loop
     cmp byte [token_mode],1
@@ -419,4 +427,6 @@ workers_start:
 .failed:
     lea rdi,[thread_err]
     jmp fatal
+
+%include "serve_abi.inc"
 

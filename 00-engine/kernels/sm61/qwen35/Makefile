@@ -23,7 +23,7 @@ build/kernels.cubin: kernels.cu
 NASM   ?= nasm
 S86    := ../../sm86/qwen35-moe
 SHARED := ../../../../shared
-ASM    := $(NASM) $(ASMFLAGS) -Werror -f elf64 -I./ -I$(S86)/ -I../dense/ -I../ -I../../sm70/dense/ -I../../sm86/dense/ -I$(SHARED)/
+ASM    := $(NASM) $(ASMFLAGS) -Werror -f elf64 -I./ -I$(S86)/ -I../dense/ -I../ -I../../sm70/dense/ -I../../sm86/dense/ -I../../../runtime/http-server/ -I$(SHARED)/
 OBJS   := $(addprefix build/,main.o nvrm.o math.o syscalls.o tokenizer.o pretok.o)
 
 build/qwen35: $(OBJS)
