@@ -1,10 +1,35 @@
-# Qwen3.5-MoE on one GTX 1080 Ti
+# Qwen3.5-MoE on a GTX 1080 Ti and a Tesla P40
 
 Measured on 23 and 24 December 2026. The card has 11 GB, the models are 21.7 GB: part of the experts is in video memory, the CPU computes the others.
 
 **35B models at Q4_K_M write about 75 to 100 tokens per second with a draft model and 75 to 81 without one, on Linux and on bare metal.** llama.cpp (CUDA) reached 44 with the same Ornith file on the same machine. Long prompts are the weak point: 160 to 230 tokens per second.
 
 **Since 25 December bare metal writes about 120 tokens per second in a chat that wrote about 100 before.** Two voltage sensors of this card are broken, which kept 9 of its 28 SMs at about 700 MHz; the kernel now works around that (`nv_sensors.inc`, see [`PORTING_GPU.md`](../../../PORTING_GPU.md)). Both speeds were read from the screen, not measured as the tables were. **All tables below are from before that**, those of Linux and llama.cpp too, and were not repeated.
+
+## Tesla P40 (24 GB)
+
+A second GP102 card, run on 28 December 2026. The P40 has 24 GB, so the whole 35B model fits in video memory and **no expert is computed by the CPU** (256 of 256 experts per layer in VRAM, no `--expert-places` tuning needed). This is the difference from the 11 GB 1080 Ti above, where part of the experts spill to the CPU.
+
+| Part | |
+| --- | --- |
+| Card | Tesla P40 (GP102, `10de:1b38`), 24 GB GDDR5X, passive, PCIe 3.0 x16 |
+| Host | Intel Core Ultra 5 (NucBox K9), Ubuntu, NVIDIA driver 580.196.07, Linux-static |
+| Model | Qwen3.5-35B-A3B requantized to pure Q4_K, 21.7 GB |
+
+The engine's `check_kquant` requires the embedding and the gate/up expert tensors to be exactly Q4_K, so a stock Q4_K_M file does not load: it keeps those tensors at Q8_0/Q5_K. The model was converted from BF16 with current llama.cpp and quantized with QKV held at Q4_K (a temporary `llama-quant.cpp` change, reverted), giving a pure Q4_K file the engine accepts.
+
+```sh
+build/qwen35 -m MODEL.gguf --gpu 0 --bench
+```
+
+| Benchmark | tok/s |
+| --- | ---: |
+| pp128 | 203 |
+| pp512 | 203 |
+| tg64 | 68 |
+| tg128 | 68 |
+
+Greedy text is coherent over multiple chat turns. `journalctl -k` is clean (no Xid) across runs. These numbers are for the raw model with no draft; the 1080 Ti figures above use different models (Ornith/Sage) on a different host, so they are not a like-for-like comparison.
 
 ## Machine
 
